@@ -43,8 +43,28 @@ module.exports = {
       throw new MoleculerError('The resource must contain a body member (a string)', 400, 'BAD_REQUEST');
 
     let newTriples = await this.bodyToTriples(body || resource, contentType);
+    
+    // Debug log
+    try {
+      const fs = require('fs');
+      const debugInfo = `\n--- CREATE RESOURCE ---\n` +
+        `resourceUri: ${resourceUri}\n` +
+        `resource: ${JSON.stringify(resource, null, 2)}\n` +
+        `Initial triples count: ${newTriples.length}\n` +
+        `Initial triples: ${newTriples.map(t => `${t.subject.value} ${t.predicate.value} ${t.object.value}`).join('\n')}\n`;
+      fs.appendFileSync('/Users/sheriflawal/Dev/mastopod-federation-architecture/ldp_create_debug.txt', debugInfo);
+    } catch (e) {}
+
     // see PUT
     newTriples = this.filterOtherNamedNodes(newTriples, resourceUri);
+
+    try {
+      const fs = require('fs');
+      const debugInfo = `Filtered triples count: ${newTriples.length}\n` +
+        `Filtered triples: ${newTriples.map(t => `${t.subject.value} ${t.predicate.value} ${t.object.value}`).join('\n')}\n`;
+      fs.appendFileSync('/Users/sheriflawal/Dev/mastopod-federation-architecture/ldp_create_debug.txt', debugInfo);
+    } catch (e) {}
+
     // see PUT
     newTriples = this.convertBlankNodesToVars(newTriples);
     // see PUT
@@ -60,6 +80,12 @@ module.exports = {
     query += 'WHERE { ';
     if (newBlankNodes.length > 0) query += this.bindNewBlankNodes(newBlankNodes);
     query += ` }`;
+
+    try {
+      const fs = require('fs');
+      const debugInfo = `Query: ${query}\n`;
+      fs.appendFileSync('/Users/sheriflawal/Dev/mastopod-federation-architecture/ldp_create_debug.txt', debugInfo);
+    } catch (e) {}
 
     await ctx.call('triplestore.update', {
       query,

@@ -51,6 +51,33 @@ module.exports = {
         await ctx.call('data-registry.awaitCreateComplete', { webId });
         await ctx.call('type-indexes.awaitCreateComplete', { webId });
 
+        // Auto-generate DID and register mapping for ATProto
+        try {
+          const url = new URL(webId);
+          const username = url.pathname.replace(/^\//, '').split('/')[0];
+          const hostname = url.hostname;
+          const handle = `${username}.${hostname}`;
+
+          ctx.broker.logger.info(`[Auth] Auto-creating ATProto DID for signup: ${handle}`);
+
+          const didResult = await ctx.call('atproto.identity.createDid', {
+            handle,
+            pdsServer: CONFIG.BASE_URL,
+            displayName: username,
+            description: `ATProto bridge account for ${webId}`
+          });
+
+          if (didResult && didResult.did) {
+            await ctx.call('atproto.bridge.registerMapping', {
+              actorUri: webId,
+              did: didResult.did
+            });
+            ctx.broker.logger.info(`[Auth] Registered ATProto mapping: ${webId} -> ${didResult.did}`);
+          }
+        } catch (error) {
+          ctx.broker.logger.error('[Auth] Failed to auto-create ATProto identity:', error.message);
+        }
+
         return res;
       }
     }

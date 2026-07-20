@@ -1,5 +1,5 @@
 // Local integration of atproto service
-const { AtprotoService } = require('@semapps/atproto');
+const AtprotoService = require('../../helpers/atproto/atproto.service');
 const CONFIG = require('../../config/config');
 
 module.exports = {

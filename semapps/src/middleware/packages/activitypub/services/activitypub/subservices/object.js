@@ -85,13 +85,15 @@ const ObjectService = {
           if (!containerUri)
             throw new Error(`Cannot create resource of type "${types.join(', ')}", no matching containers were found!`);
 
+          const forcedResourceUri = activity.object.id || activity.object['@id'];
           objectUri = await ctx.call(
             container?.controlledActions?.post || 'ldp.container.post',
             {
               containerUri,
               resource: activity.object,
               contentType: MIME_TYPES.JSON,
-              webId: actorUri
+              webId: actorUri,
+              ...(forcedResourceUri ? { forcedResourceUri } : {})
             },
             {
               meta: {

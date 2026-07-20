@@ -165,6 +165,15 @@ const ActorService = {
         const actor = await this.actions.get({ actorUri, webId }, { parentCtx: ctx });
         return actor && actor[predicate];
       }
+    },
+    isLocal: {
+      params: {
+        actorUri: { type: 'string' }
+      },
+      async handler(ctx) {
+        const { actorUri } = ctx.params;
+        return !(await ctx.call('ldp.remote.isRemote', { resourceUri: actorUri }));
+      }
     }
   },
   methods: {

@@ -1,5 +1,5 @@
 // Bridge service for cross-protocol synchronization
-const { BridgeService } = require('@semapps/atproto');
+const BridgeService = require('../../helpers/atproto/bridge.service');
 const CONFIG = require('../../config/config');
 
 module.exports = {

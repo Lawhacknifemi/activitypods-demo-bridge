@@ -1,5 +1,5 @@
 // Federation service for atproto external federation
-const { FederationService } = require('@semapps/atproto');
+const FederationService = require('../../helpers/atproto/federation.service');
 const CONFIG = require('../../config/config');
 
 module.exports = {

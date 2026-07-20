@@ -96,6 +96,7 @@ module.exports = {
         path: '/atproto',
         bodyParsers: { json: { limit: '1mb' } },
         aliases: {
+          'GET /hello': 'atproto.hello',
           'POST /record/:did/:collection/:rkey': 'atproto.createRecord',
           'GET /record/:did/:collection/:rkey': 'atproto.getRecord',
           'PUT /record/:did/:collection/:rkey': 'atproto.updateRecord',

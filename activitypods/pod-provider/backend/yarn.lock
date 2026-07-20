@@ -781,7 +781,7 @@ __metadata:
 
 "@semapps/atproto@file:/Users/sheriflawal/Dev/activitypods-demo-bridge/semapps/src/middleware/packages/atproto::locator=activitypods-backend%40workspace%3A.":
   version: 1.0.0
-  resolution: "@semapps/atproto@file:/Users/sheriflawal/Dev/activitypods-demo-bridge/semapps/src/middleware/packages/atproto#/Users/sheriflawal/Dev/activitypods-demo-bridge/semapps/src/middleware/packages/atproto::hash=eac60f&locator=activitypods-backend%40workspace%3A."
+  resolution: "@semapps/atproto@file:/Users/sheriflawal/Dev/activitypods-demo-bridge/semapps/src/middleware/packages/atproto#/Users/sheriflawal/Dev/activitypods-demo-bridge/semapps/src/middleware/packages/atproto::hash=12bb6e&locator=activitypods-backend%40workspace%3A."
   dependencies:
     "@ipld/dag-cbor": "npm:^3.0.0"
     "@semapps/jsonld": "npm:1.1.4"
@@ -794,7 +794,7 @@ __metadata:
     moleculer-web: "npm:^0.10.0-beta1"
     multiformats: "npm:^13.3.7"
     ws: "npm:^8.18.3"
-  checksum: 10c0/fa75ea39a239501821d8bed7456fac36e2dc2f4d3953d603014505a1e59a9f9af4799bf70fb4e70b0c25cd9d9adac91ee37b7ff4280e6286edf9ef9438292ed7
+  checksum: 10c0/1a1aba2075470014b72cbd4f95366415f1b81cdba9a50700ac4e3986f2477d7ce84640c64d39f45f70c788176517a36eaa4c5225974385a1666a5fb864447170
   languageName: node
   linkType: hard
 
@@ -1446,6 +1446,7 @@ __metadata:
     oidc-provider: "npm:^8.4.1"
     readable-stream: "npm:^4.5.2"
     sanitize-html: "npm:^2.6.1"
+    ulid: "npm:^3.0.2"
     url-join: "npm:^4.0.1"
     ws: "npm:^8.18.3"
   languageName: unknown
@@ -8981,6 +8982,15 @@ __metadata:
   dependencies:
     multiformats: "npm:^9.4.2"
   checksum: 10c0/9946668e04f29b46bbb73cca3d190f63a2fbfe5452f8e6551ef4257d9d597b72da48fa895c15ef2ef772808a5335b3305f69da5f13a09f8c2924896b409565ff
+  languageName: node
+  linkType: hard
+
+"ulid@npm:^3.0.2":
+  version: 3.0.2
+  resolution: "ulid@npm:3.0.2"
+  bin:
+    ulid: dist/cli.js
+  checksum: 10c0/3993499f0cb3f322e46a8da7144b184d9b12d2cc1976dd7eeb35fc2b4e153c547e8963db4d5a320995c481b0e0294289ba8260e0f69dce99ded3c647c33ac574
   languageName: node
   linkType: hard
 
