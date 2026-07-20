@@ -151,8 +151,8 @@ const AppControlMiddleware = ({ baseUrl }) => ({
         const { collectionUri, ...activity } = ctx.params;
         const podOwner = getParentContainerUri(collectionUri);
 
-        // Bypass checks if user is posting to their outbox
-        if (ctx.meta.webId === podOwner) {
+        // Bypass checks if system or user is posting to their own outbox
+        if (ctx.meta.webId === 'system' || (ctx.meta.webId && collectionUri.startsWith(ctx.meta.webId))) {
           return next(ctx);
         }
 
