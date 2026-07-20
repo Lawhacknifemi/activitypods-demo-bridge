@@ -129,11 +129,31 @@ const BridgeService = {
         };
       }
 
+      // 3. Handle Announce (Repost) activity
+      if (activity.type === 'Announce') {
+        const targetUri = typeof activity.object === 'string' ? activity.object : activity.object?.id;
+        if (!targetUri) return null;
+
+        return {
+          did,
+          collection: 'app.bsky.feed.repost',
+          record: {
+            $type: 'app.bsky.feed.repost',
+            subject: {
+              uri: targetUri,
+              cid: activity.object?.cid || 'bafyreidplaceholder'
+            },
+            createdAt: activity.published || new Date().toISOString()
+          },
+          rkey: this.generateRkeyFromActivity(activity)
+        };
+      }
+
       return null;
     },
 
     /**
-     * Convert atproto record (post / like) to ActivityPub format
+     * Convert atproto record (post / like / repost) to ActivityPub format
      */
     async convertAtprotoToActivityPub(ctx) {
       const { record, did, collection } = ctx.params;
@@ -153,6 +173,20 @@ const BridgeService = {
         return {
           '@context': await ctx.call('jsonld.context.get'),
           type: 'Like',
+          actor: actorUri,
+          object: targetUri,
+          published: record.createdAt || new Date().toISOString()
+        };
+      }
+
+      // 2. Convert ATProto Repost record to ActivityPub Announce activity
+      if (collection === 'app.bsky.feed.repost') {
+        const targetUri = record.subject?.uri;
+        if (!targetUri) return null;
+
+        return {
+          '@context': await ctx.call('jsonld.context.get'),
+          type: 'Announce',
           actor: actorUri,
           object: targetUri,
           published: record.createdAt || new Date().toISOString()
