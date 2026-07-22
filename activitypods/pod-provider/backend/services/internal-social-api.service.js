@@ -403,23 +403,29 @@ module.exports = {
         let account;
         try {
           account = await ctx.call('auth.account.findByWebId', { webId: canonicalAccountId });
-        } catch {
+          console.log("[VerifyPassword] found account by webId:", canonicalAccountId, "account:", account);
+        } catch (e) {
+          console.error("[VerifyPassword] findByWebId failed:", e);
           account = null;
         }
 
         if (!account) {
           this.dummyPasswordCheck(password);
           ctx.meta.$statusCode = 401;
+          console.warn("[VerifyPassword] account not found for webId:", canonicalAccountId);
           return { ok: false, reason: 'invalid_credentials' };
         }
 
         // auth.account.verify returns the account on success, throws on failure
         try {
+          console.log("[VerifyPassword] calling auth.account.verify for username:", account.username, "password length:", password.length);
           await ctx.call('auth.account.verify', {
             username: account.username,
             password,
           });
-        } catch {
+          console.log("[VerifyPassword] auth.account.verify succeeded");
+        } catch (err) {
+          console.error("[VerifyPassword] auth.account.verify failed:", err);
           ctx.meta.$statusCode = 401;
           return { ok: false, reason: 'invalid_credentials' };
         }
