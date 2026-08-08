@@ -6,6 +6,7 @@ const { cleanObject } = require('../../helpers/atproto/atproto-utils');
  */
 const BridgeService = {
   name: 'atproto.bridge',
+  dependencies: ['identitybindings'],
   settings: {
     baseUri: null,
     // Mapping between ActivityPub actors and atproto DIDs
@@ -49,19 +50,48 @@ const BridgeService = {
     },
 
     /**
-     * Get the DID for an ActivityPub actor
+     * Get the DID for an ActivityPub actor.
+     *
+     * identitybindings is the durable source of truth (survives restarts);
+     * the in-memory actorToDidMapping is kept only as a hot-path cache for
+     * accounts registered earlier in this same process lifetime.
      */
     async getDidForActor(ctx) {
       const { actorUri } = ctx.params;
+
+      try {
+        const binding = await ctx.call('identitybindings.getByCanonicalAccountId', {
+          canonicalAccountId: actorUri
+        });
+        if (binding && binding.atprotoDid) {
+          this.settings.actorToDidMapping.set(actorUri, binding.atprotoDid);
+          return binding.atprotoDid;
+        }
+      } catch (error) {
+        this.logger.warn(`Bridge: identitybindings lookup failed for ${actorUri}:`, error.message);
+      }
+
       return this.settings.actorToDidMapping.get(actorUri);
     },
 
     /**
-     * Get the ActivityPub actor for a DID
+     * Get the ActivityPub actor for a DID (see getDidForActor for the
+     * durable-store-first, in-memory-cache-fallback rationale).
      */
     async getActorForDid(ctx) {
       const { did } = ctx.params;
-      
+
+      try {
+        const binding = await ctx.call('identitybindings.getByDid', { did });
+        if (binding && (binding.canonicalAccountId || binding.webId)) {
+          const actorUri = binding.canonicalAccountId || binding.webId;
+          this.settings.actorToDidMapping.set(actorUri, did);
+          return actorUri;
+        }
+      } catch (error) {
+        this.logger.warn(`Bridge: identitybindings lookup failed for ${did}:`, error.message);
+      }
+
       for (const [actorUri, mappedDid] of this.settings.actorToDidMapping.entries()) {
         if (mappedDid === did) {
           return actorUri;
@@ -91,6 +121,7 @@ const BridgeService = {
 
         return {
           did,
+          canonicalAccountId: actorUri,
           collection: 'app.bsky.feed.like',
           record: {
             $type: 'app.bsky.feed.like',
@@ -120,9 +151,10 @@ const BridgeService = {
             }
           })
         };
-        
+
         return {
           did,
+          canonicalAccountId: actorUri,
           collection: 'app.bsky.feed.post',
           record: atprotoPost,
           rkey: this.generateRkeyFromActivity(activity)
@@ -136,6 +168,7 @@ const BridgeService = {
 
         return {
           did,
+          canonicalAccountId: actorUri,
           collection: 'app.bsky.feed.repost',
           record: {
             $type: 'app.bsky.feed.repost',
@@ -230,7 +263,18 @@ const BridgeService = {
       try {
         const { activity } = payload;
         this.logger.info('Bridge: Handling ActivityPub post:', activity.id);
-        
+
+        // Respect an explicit "ActivityPub only" request (see
+        // internal-social-api.service.js's postToOutbox, which sets this
+        // full-URI-keyed marker before posting — a plain short field name
+        // wouldn't reliably survive the LDP persist+refetch round trip this
+        // activity has already been through by the time we see it here).
+        const targetProtocol = activity['https://activitypods.org/ns#targetProtocol'] || activity.targetProtocol;
+        if (targetProtocol === 'activitypods') {
+          this.logger.info('Bridge: Skipping ATProto mirror (activity is ActivityPub-only by request):', activity.id);
+          return;
+        }
+
         // Convert ActivityPub to atproto format
         const atprotoData = await this.broker.call('atproto.bridge.convertActivityPubToAtproto', {
           activity

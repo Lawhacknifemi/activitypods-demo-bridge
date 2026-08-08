@@ -102,11 +102,25 @@ function derToCompact(derBuf) {
   const sLen = derBuf[offset++];
   const sBytes = derBuf.slice(offset, offset + sLen);
 
-  // Pad each component to exactly 32 bytes (DER may prefix a 0x00 sign byte)
-  const r = Buffer.alloc(32);
-  const s = Buffer.alloc(32);
-  rBytes.copy(r, 32 - rBytes.length);
-  sBytes.copy(s, 32 - sBytes.length);
+  // Normalize each component to exactly 32 bytes. DER may prefix a 0x00
+  // sign-disambiguation byte, making a component 33 bytes — the previous
+  // code only handled the <32-byte (needs left-padding) case; a 33-byte
+  // component made `32 - rBytes.length` negative, crashing Buffer.copy
+  // ("targetStart... Received -1"). This is a per-signature coin flip (DER
+  // adds that byte whenever the component's high bit is set), so it failed
+  // intermittently rather than every time.
+  const to32Bytes = component => {
+    if (component.length === 32) return component;
+    if (component.length > 32) {
+      // Strip the leading sign-disambiguation byte(s).
+      return component.slice(component.length - 32);
+    }
+    const padded = Buffer.alloc(32);
+    component.copy(padded, 32 - component.length);
+    return padded;
+  };
+  const r = to32Bytes(rBytes);
+  const s = to32Bytes(sBytes);
 
   // Low-S normalization: if s > n/2, replace with n - s
   const sInt = BigInt("0x" + s.toString("hex"));
@@ -182,7 +196,16 @@ function signSecp256k1(privateKeyPem, dataBytes) {
 module.exports = {
   name: "signing",
 
-  dependencies: ["keys", "activitypub.actor", "actors", "identitybindings"],
+  // BUGFIX: "actors" is not a registered service anywhere in this backend, so
+  // this service was permanently stuck at "Waiting for service(s)..." and
+  // NONE of its actions (including signAtprotoCommit/signAtprotoPlcOp/
+  // getAtprotoPublicKey, which don't call "actors" at all) could ever
+  // register. signHttpRequestsBatch's actor-resolution calls
+  // (ctx.call('actors.resolveWebIdForActor'/'actors.getPublicKeyId')) are a
+  // pre-existing separate gap — presumably that action's own real dependency
+  // — left as-is/out of scope here; removing the blanket startup dependency
+  // only unblocks the actions that don't actually need it.
+  dependencies: ["keys", "activitypub.actor", "identitybindings"],
 
   settings: {
     auth: {
@@ -431,14 +454,20 @@ module.exports = {
       },
       params: {
         canonicalAccountId: { type: "string", min: 1 },
-        did: { type: "string", min: 1 },
+        did: { type: "string", optional: true, default: "" },
         operationBytesBase64: { type: "string", min: 1 },
+        // Genesis PLC operations have no DID yet — the DID is *derived from*
+        // the signed operation, so it can't be known before signing. In this
+        // mode we sign with the account's rotation key without requiring or
+        // validating a did:plc identity at all; the caller is responsible
+        // for computing/publishing the resulting DID afterward.
+        isGenesis: { type: "boolean", optional: true, default: false },
       },
 
       async handler(ctx) {
         this._auth(ctx);
 
-        const { canonicalAccountId, did, operationBytesBase64 } = ctx.params;
+        const { canonicalAccountId, did, operationBytesBase64, isGenesis } = ctx.params;
 
         let binding;
         try {
@@ -462,6 +491,23 @@ module.exports = {
         const rotationPrivateKeyPem = keyPair?.privateKeyPem || keyPair?.privateKey;
         if (!rotationPrivateKeyPem) {
           throw new MoleculerError("AT rotation private key not available", 500, "KEY_UNAVAILABLE", { keyRef: binding.atRotationKeyRef });
+        }
+
+        if (isGenesis) {
+          let signatureBase64Url;
+          try {
+            const opBytes = Buffer.from(operationBytesBase64, "base64");
+            signatureBase64Url = signSecp256k1(rotationPrivateKeyPem, opBytes);
+          } catch (e) {
+            throw new MoleculerError("PLC genesis op signing failed", 500, "SIGNING_FAILED", { message: e?.message });
+          }
+          return {
+            did: null,
+            keyId: null,
+            signatureBase64Url,
+            algorithm: "k256",
+            signedAt: new Date().toISOString(),
+          };
         }
 
         // Validate caller-supplied DID matches the binding

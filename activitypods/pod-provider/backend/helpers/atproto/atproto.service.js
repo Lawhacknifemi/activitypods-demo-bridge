@@ -25,8 +25,8 @@ const AtprotoService = {
     // TODO: This is a basic implementation - will be enhanced later
     async createRecord(ctx) {
       // Handle both direct calls and REST API calls
-      let { collection, record, rkey, did } = ctx.params;
-      
+      let { collection, record, rkey, did, canonicalAccountId } = ctx.params;
+
       // Debug: Log what we're receiving
       this.logger.info('=== DEBUG: createRecord called ===');
       this.logger.info('ctx.params:', JSON.stringify(ctx.params, null, 2));
@@ -36,7 +36,7 @@ const AtprotoService = {
         this.logger.info('ctx.request.headers:', JSON.stringify(ctx.request.headers, null, 2));
       }
       this.logger.info('ctx.meta:', JSON.stringify(ctx.meta, null, 2));
-      
+
       // For REST API calls, moleculer-web merges URL params with request body
       // So ctx.params contains both URL parameters and the record data
       // We need to extract the record data by removing the URL parameters
@@ -46,17 +46,19 @@ const AtprotoService = {
         delete allParams.did;
         delete allParams.collection;
         delete allParams.rkey;
-        
+        delete allParams.canonicalAccountId;
+
         // If there are remaining parameters, they are the record data
         if (Object.keys(allParams).length > 0) {
           record = allParams;
         }
       }
-      
+
       // URL parameters are already in ctx.params from moleculer-web
       did = ctx.params.did || did;
       collection = ctx.params.collection || collection;
       rkey = ctx.params.rkey || rkey;
+      canonicalAccountId = ctx.params.canonicalAccountId || canonicalAccountId;
       
       this.logger.info('Creating atproto record:', { collection, rkey, did });
       
@@ -91,7 +93,18 @@ const AtprotoService = {
         
         // Create new repository with proper context binding
         const storageCall = (action, params) => ctx.call(`triplestore.${action}`, params);
-        repo = await Repo.initialize(did, storageCall, null, null);
+        // Bound signing.signAtprotoCommit caller — in-process action calls
+        // don't go through moleculer-web, so $headers isn't populated by an
+        // actual HTTP request; supply the shared-secret header manually,
+        // matching how fedify-sidecar's SigningClient authenticates the same
+        // endpoint over HTTP.
+        const signCall = canonicalAccountId
+          ? params =>
+              ctx.call('signing.signAtprotoCommit', params, {
+                meta: { $headers: { authorization: `Bearer ${process.env.ACTIVITYPODS_TOKEN || ''}` } }
+              })
+          : null;
+        repo = await Repo.initialize(did, storageCall, signCall, null, canonicalAccountId);
         this.settings.repositories.set(did, repo);
         this.logger.info('Created new repository for DID:', did);
       }
@@ -178,16 +191,40 @@ const AtprotoService = {
           collection,
           rkey: recordKey
         });
-        
-        // Broadcast to firehose if federation is enabled
+
+        // Publish the commit onto RedPanda's at.commit.v1 topic — this is
+        // what fedify-sidecar's AtFirehoseRuntime already consumes and
+        // serves over com.atproto.sync.subscribeRepos to real relays.
+        // Replaces the old atproto.federation.broadcastToFirehose call,
+        // which only broadcast to this service's own disconnected local
+        // firehose port.
         try {
-          await ctx.call('atproto.federation.broadcastToFirehose', {
-            message: firehoseMsg
+          const carBytes = await repo.getCheckout(commitResult.commitCid);
+          await ctx.call('atproto.redpanda.publishCommit', {
+            did,
+            canonicalAccountId,
+            repoVersion: 3,
+            rev: commitResult.rev,
+            commitCid: commitResult.commitCid,
+            prevCommitCid: commitResult.prevCommitCid || null,
+            prevDataCid: commitResult.prevDataCid || null,
+            ops: [
+              {
+                action: 'create',
+                collection,
+                rkey: recordKey,
+                uri: `at://${did}/${collection}/${recordKey}`,
+                cid: recordCid.toString(),
+                record: cleanedRecord
+              }
+            ],
+            carSliceBase64: carBytes.toString('base64'),
+            emittedAt: new Date().toISOString()
           });
         } catch (error) {
-          this.logger.warn('Failed to broadcast to firehose:', error.message);
+          this.logger.warn('Failed to publish commit to RedPanda:', error.message);
         }
-        
+
         return {
           uri: `at://${did}/${collection}/${recordKey}`,
           cid: recordCid.toString(),

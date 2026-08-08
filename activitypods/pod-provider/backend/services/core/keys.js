@@ -73,7 +73,16 @@ module.exports = {
         const publicKeyMultibase = secp256k1PubkeyToMultibase(compressed);
 
         const keyObject = {
-          '@context': ['https://w3id.org/security/suites/jws-2020/v1'],
+          // BUGFIX: the jws-2020 context alone doesn't define terms for
+          // publicKeyPem/privateKeyPem/owner (only e.g. publicKeyJwk), so
+          // those properties were silently dropped during JSON-LD expansion
+          // before ever reaching the triplestore — every secp256k1 key ever
+          // generated persisted with no key material at all. The @vocab
+          // fallback gives every otherwise-unmapped property a real,
+          // consistent predicate URI so nothing gets silently discarded.
+          // Fine for this internal-only key storage, which never needs to
+          // interoperate with external JSON-LD consumers.
+          '@context': ['https://w3id.org/security/suites/jws-2020/v1', { '@vocab': 'https://atproto.com/ns#' }],
           '@type': ['urn:secp256k1-key', 'https://w3id.org/security#VerificationMethod'],
           publicKeyPem: publicKey,
           privateKeyPem: privateKey,
@@ -134,6 +143,19 @@ module.exports = {
           webId
         });
 
+        // BUGFIX: ldp.resource.get frames the response using the caller's
+        // resolved default context (jsonld.context.get()), not necessarily
+        // the @vocab this key was written under (see
+        // generateSecp256k1Key's @vocab comment) — passing an explicit
+        // jsonContext override here did not change that in practice, so
+        // rather than depend on framing/compaction behavior, read both the
+        // short-form (in case framing ever does compact them) and the
+        // full-URI form the fields actually come back as today.
+        const pick = (short, full) => keyObject[short] ?? keyObject[full];
+        const privateKeyPem = pick('privateKeyPem', 'https://atproto.com/ns#privateKeyPem');
+        const publicKeyPem = pick('publicKeyPem', 'https://atproto.com/ns#publicKeyPem');
+        const publicKeyMultibase = pick('publicKeyMultibase', 'https://atproto.com/ns#publicKeyMultibase');
+
         const types = keyObject['@type'] || keyObject.type || [];
         const isAtprotoKey = Array.isArray(types) ? types.includes('urn:secp256k1-key') : types === 'urn:secp256k1-key';
         if (!isAtprotoKey) {
@@ -142,12 +164,12 @@ module.exports = {
 
         return {
           keyRef,
-          privateKeyPem: keyObject.privateKeyPem,
-          publicKeyPem: keyObject.publicKeyPem,
-          publicKeyMultibase: keyObject.publicKeyMultibase,
+          privateKeyPem,
+          publicKeyPem,
+          publicKeyMultibase,
           // Compatibility fields (keys.getAtprotoKeyPair returns both PEM versions)
-          privateKey: keyObject.privateKeyPem,
-          publicKey: keyObject.publicKeyPem
+          privateKey: privateKeyPem,
+          publicKey: publicKeyPem
         };
       }
     }

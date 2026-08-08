@@ -51,30 +51,70 @@ module.exports = {
         await ctx.call('data-registry.awaitCreateComplete', { webId });
         await ctx.call('type-indexes.awaitCreateComplete', { webId });
 
-        // Auto-generate DID and register mapping for ATProto
+        // Auto-generate a real, publicly-registered did:plc and register
+        // mapping for ATProto.
+        //
+        // Order matters here: a did:plc genesis operation's DID is derived
+        // from a hash of the operation itself, which must already reference
+        // the account's real public keys — so the keys have to exist before
+        // atproto.identity.createDid is called, not after.
         try {
           const url = new URL(webId);
           const username = url.pathname.replace(/^\//, '').split('/')[0];
           const hostname = url.hostname;
           const handle = `${username}.${hostname}`;
 
-          ctx.broker.logger.info(`[Auth] Auto-creating ATProto DID for signup: ${handle}`);
+          const [commitKey, rotationKey] = await Promise.all([
+            ctx.call('keys.generateSecp256k1Key', { webId, attachToWebId: false, publishKey: false }),
+            ctx.call('keys.generateSecp256k1Key', { webId, attachToWebId: false, publishKey: false })
+          ]);
+
+          // Partial binding (keys, no DID yet) — signAtprotoPlcOp's genesis
+          // path needs atRotationKeyRef to sign the genesis operation.
+          await ctx.call('identitybindings.upsert', {
+            canonicalAccountId: webId,
+            webId,
+            atSigningKeyRef: commitKey.keyRef,
+            atRotationKeyRef: rotationKey.keyRef
+          });
+
+          ctx.broker.logger.info(`[Auth] Auto-creating real did:plc for signup: ${handle}`);
 
           const didResult = await ctx.call('atproto.identity.createDid', {
             handle,
-            pdsServer: CONFIG.BASE_URL,
-            displayName: username,
-            description: `ATProto bridge account for ${webId}`
+            pdsServer: CONFIG.ATPROTO_PDS_ENDPOINT,
+            canonicalAccountId: webId,
+            commitPublicKeyMultibase: commitKey.publicKeyMultibase,
+            rotationPublicKeyMultibase: rotationKey.publicKeyMultibase
           });
 
           if (didResult && didResult.did) {
+            // Fast-path cache for this process lifetime (see helpers/atproto/bridge.service.js).
             await ctx.call('atproto.bridge.registerMapping', {
               actorUri: webId,
               did: didResult.did
             });
-            ctx.broker.logger.info(`[Auth] Registered ATProto mapping: ${webId} -> ${didResult.did}`);
+
+            // Finalize the durable identity binding now that the real DID
+            // is known and published.
+            await ctx.call('identitybindings.upsert', {
+              canonicalAccountId: webId,
+              webId,
+              atprotoDid: didResult.did,
+              atprotoHandle: handle,
+              atSigningKeyRef: commitKey.keyRef,
+              atRotationKeyRef: rotationKey.keyRef
+            });
+
+            ctx.broker.logger.info(
+              `[Auth] Registered durable ATProto identity binding: ${webId} -> ${didResult.did}`
+            );
           }
         } catch (error) {
+          // Do not fail signup over this — the account itself is created;
+          // only the ATProto identity is missing, and AT projection for
+          // this account will fail closed (see helpers/atproto/bridge.service.js)
+          // rather than break the underlying AP post.
           ctx.broker.logger.error('[Auth] Failed to auto-create ATProto identity:', error.message);
         }
 

@@ -1,9 +1,10 @@
-const crypto = require('crypto');
 const base64url = require('base64url');
+const crypto = require('crypto');
+const { dagCbor } = require('./atproto-utils');
 
 const IdentityService = {
   name: 'atproto.identity',
-  
+
   settings: {
     plcServer: 'https://plc.directory',
     pdsServer: null, // Will be set from config
@@ -16,81 +17,122 @@ const IdentityService = {
 
   actions: {
     /**
-     * Create a new DID with the provided information
+     * Create a new DID by building, signing, and submitting a real did:plc
+     * genesis operation to the PLC directory (settings.plcServer — the real
+     * production https://plc.directory by default). The resulting DID is
+     * publicly resolvable by any relay/PDS/client, matching how a real
+     * account is provisioned on the network.
+     *
+     * Requires the caller to have already generated the account's commit
+     * and rotation secp256k1 keys and to pass their public keys in
+     * multibase form (see services/core/auth.js's signup hook) — a
+     * genesis operation's DID is derived from a hash of the operation
+     * itself, which must already reference the real public keys.
      */
     async createDid(ctx) {
-      const { handle, pdsServer, displayName, description } = ctx.params;
-      
-      if (!handle) {
-        throw new Error('Handle is required');
-      }
-      
-      if (!pdsServer) {
-        throw new Error('PDS server is required');
+      const {
+        handle,
+        pdsServer,
+        canonicalAccountId,
+        commitPublicKeyMultibase,
+        rotationPublicKeyMultibase
+      } = ctx.params;
+
+      if (!handle) throw new Error('Handle is required');
+      if (!pdsServer) throw new Error('PDS server is required');
+      if (!canonicalAccountId) throw new Error('canonicalAccountId is required');
+      if (!commitPublicKeyMultibase) throw new Error('commitPublicKeyMultibase is required');
+      if (!rotationPublicKeyMultibase) throw new Error('rotationPublicKeyMultibase is required');
+
+      this.logger.info('Creating real did:plc for handle:', handle);
+
+      // 1. Build the unsigned genesis operation per the did:plc spec
+      //    (https://github.com/did-method-plc/did-method-plc).
+      const unsignedOp = {
+        type: 'plc_operation',
+        rotationKeys: [`did:key:${rotationPublicKeyMultibase}`],
+        verificationMethods: { atproto: `did:key:${commitPublicKeyMultibase}` },
+        alsoKnownAs: [`at://${handle}`],
+        services: {
+          atproto_pds: { type: 'AtprotoPersonalDataServer', endpoint: pdsServer }
+        },
+        prev: null
+      };
+
+      // 2. Sign the DAG-CBOR-encoded unsigned operation with the rotation key.
+      const unsignedOpBytes = await dagCbor.encode(unsignedOp);
+      const signResult = await ctx.call(
+        'signing.signAtprotoPlcOp',
+        {
+          canonicalAccountId,
+          did: '',
+          operationBytesBase64: Buffer.from(unsignedOpBytes).toString('base64'),
+          isGenesis: true
+        },
+        // In-process action calls don't go through moleculer-web, so
+        // $headers isn't populated by a real HTTP request — supply the
+        // shared-secret header manually (see the matching signCall in
+        // atproto.service.js#createRecord for the same pattern).
+        { meta: { $headers: { authorization: `Bearer ${process.env.ACTIVITYPODS_TOKEN || ''}` } } }
+      );
+      // 3. The DID is derived from the SHA-256 hash of the DAG-CBOR-encoded
+      //    SIGNED operation, base32-encoded (RFC4648, lowercase, unpadded)
+      //    and truncated to 24 characters. Per spec, `sig` is included in
+      //    this hashed form as a base64url STRING, not raw bytes — using
+      //    raw bytes here (an earlier version of this code) computes a
+      //    different hash than the real PLC directory does, and it will
+      //    reject the operation with "Hash of genesis operation does not
+      //    match DID identifier".
+      const signedOp = { ...unsignedOp, sig: signResult.signatureBase64Url };
+      const signedOpBytes = await dagCbor.encode(signedOp);
+      const opHash = crypto.createHash('sha256').update(Buffer.from(signedOpBytes)).digest();
+      const { base32 } = await import('multiformats/bases/base32');
+      const did = 'did:plc:' + base32.baseEncode(opHash).slice(0, 24);
+
+      this.logger.info('Computed real did:plc:', did);
+
+      // 4. Submit to the PLC directory (same JSON representation used for hashing).
+      const plcUrl = `${this.settings.plcServer}/${did}`;
+      const response = await fetch(plcUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(signedOp)
+      });
+      if (!response.ok) {
+        const text = await response.text().catch(() => '');
+        throw new Error(`PLC directory rejected genesis operation (HTTP ${response.status}): ${text}`);
       }
 
-      this.logger.info('Creating DID for handle:', handle);
+      this.logger.info('Published to PLC directory:', plcUrl);
 
+      // 5. Persist locally too, for the existing listDids/getDid actions.
       try {
-        // Create the identities dataset if it doesn't exist
-        try {
-          await ctx.call('triplestore.dataset.create', { dataset: 'identities' });
-          this.logger.info('Created identities dataset');
-        } catch (error) {
-          this.logger.info('Identities dataset already exists or creation failed:', error.message);
-        }
-
-        // Generate a simple DID using handle and timestamp
-        const timestamp = Date.now();
-        const didData = `${handle}:${pdsServer}:${timestamp}`;
-        const didHash = crypto.createHash('sha256').update(didData).digest();
-        
-        // Create a simple DID format
-        const didHex = didHash.toString('hex');
-        const plcDid = 'did:plc:' + didHex.slice(0, 24);
-
-        this.logger.info('Generated DID:', plcDid);
-
-        // Store the DID information
-        const keyData = {
-          did: plcDid,
-          handle: handle,
-          pdsServer: pdsServer,
-          displayName: displayName || '',
-          description: description || '',
-          createdAt: new Date().toISOString()
-        };
-
-        // Store in triplestore for persistence
-        await ctx.call('triplestore.insert', {
-          resource: `
-            <${plcDid}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://atproto.com/ns#Identity> .
-            <${plcDid}> <https://atproto.com/ns#hasHandle> "${handle}" .
-            <${plcDid}> <https://atproto.com/ns#hasPdsServer> "${pdsServer}" .
-            <${plcDid}> <https://atproto.com/ns#hasDisplayName> "${displayName || ''}" .
-            <${plcDid}> <https://atproto.com/ns#hasDescription> "${description || ''}" .
-            <${plcDid}> <https://atproto.com/ns#hasPrivateKey> "${base64url.encode(JSON.stringify(keyData))}" .
-            <${plcDid}> <https://www.w3.org/ns/activitystreams#published> "${new Date().toISOString()}"^^<http://www.w3.org/2001/XMLSchema#dateTime> .
-          `,
-          contentType: 'application/n-triples',
-          dataset: 'identities',
-          webId: 'system'
-        });
-
-        return {
-          did: plcDid,
-          handle: handle,
-          pdsServer: pdsServer,
-          displayName: displayName,
-          description: description,
-          success: true,
-          message: 'DID created successfully (simplified version)'
-        };
-
+        await ctx.call('triplestore.dataset.create', { dataset: 'identities' });
       } catch (error) {
-        this.logger.error('DID creation failed:', error);
-        throw new Error(`DID creation failed: ${error.message}`);
+        this.logger.info('Identities dataset already exists or creation failed:', error.message);
       }
+
+      const createdAt = new Date().toISOString();
+      await ctx.call('triplestore.insert', {
+        resource: `
+          <${did}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://atproto.com/ns#Identity> .
+          <${did}> <https://atproto.com/ns#hasHandle> "${handle}" .
+          <${did}> <https://atproto.com/ns#hasPdsServer> "${pdsServer}" .
+          <${did}> <https://atproto.com/ns#hasGenesisOperation> "${base64url.encode(JSON.stringify(signedOp))}" .
+          <${did}> <https://www.w3.org/ns/activitystreams#published> "${createdAt}"^^<http://www.w3.org/2001/XMLSchema#dateTime> .
+        `,
+        contentType: 'application/n-triples',
+        dataset: 'identities',
+        webId: 'system'
+      });
+
+      return {
+        did,
+        handle,
+        pdsServer,
+        success: true,
+        message: 'did:plc genesis operation created, signed, and published to the PLC directory'
+      };
     },
 
     /**

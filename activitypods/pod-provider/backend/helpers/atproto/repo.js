@@ -8,11 +8,16 @@ const { MST, MemoryStorage, tidNow, hashToCid, cleanObject } = require('./atprot
  * Manages commits, blocks, and record storage
  */
 class Repo extends EventEmitter {
-    constructor(did, storage, signingKey, tree) {
+    constructor(did, storage, signCall, tree, canonicalAccountId) {
         super();
         this.did = did;
         this.storage = storage; // RDF storage instead of SQLite
-        this.signingKey = signingKey;
+        // signCall(params) -> Promise<{ signatureBase64Url }>, bound to
+        // ctx.call('signing.signAtprotoCommit', params). Null in contexts
+        // (e.g. tests) where no account/signing context is available —
+        // commits are then left unsigned, same as historical behavior.
+        this.signCall = signCall;
+        this.canonicalAccountId = canonicalAccountId || null;
         this.tree = tree || MST.create(new MemoryStorage());
         this.commitSeq = 0;
         this.logger = console; // Simple console logger for now
@@ -22,26 +27,43 @@ class Repo extends EventEmitter {
      * Initialize a new repository
      * @param {string} did - The DID for the repository
      * @param {any} storage - Storage backend
-     * @param {any} signingKey - Signing key for commits
+     * @param {Function|null} signCall - Bound signing.signAtprotoCommit caller
      * @param {MST} tree - Optional MST instance
+     * @param {string} [canonicalAccountId] - Owning account, required for signing
      * @returns {Repo} Initialized repository
      */
-    static async initialize(did, storage, signingKey, tree) {
-        const repo = new Repo(did, storage, signingKey, tree || MST.create(new MemoryStorage()));
-        
+    static async initialize(did, storage, signCall, tree, canonicalAccountId) {
+        const repo = new Repo(did, storage, signCall, tree || MST.create(new MemoryStorage()), canonicalAccountId);
+
         // Create dataset if it doesn't exist
         try {
             await repo.createDataset();
         } catch (error) {
             repo.logger.warn(`Failed to create dataset for ${did}:`, error.message);
         }
-        
+
         // Create initial commit if needed
         const initialCommit = await repo.getLatestCommit();
         if (!initialCommit) {
             await repo.createInitialCommit();
+        } else if (!tree) {
+            // BUGFIX: without this, every fresh Repo instance for a DID that
+            // already has commits (e.g. after an ActivityPods process
+            // restart — this.settings.repositories in atproto.service.js is
+            // an in-memory Map, wiped on restart) started from an EMPTY MST,
+            // silently losing track of every previously-added record even
+            // though their blocks are still durably stored in Fuseki. The
+            // next commit's `data` root would then only reflect records
+            // added since the restart, producing a structurally incomplete
+            // repo. Reload the actual tree from the last known root instead.
+            const rootCidStr = repo._extractCidString(initialCommit.commit?.data);
+            if (rootCidStr) {
+                const { CID } = await import('multiformats/cid');
+                repo.tree = await MST.load({ get: cid => repo.getBlock(cid) }, CID.parse(rootCidStr));
+                repo.logger.info(`Reloaded existing MST for ${did} from root ${rootCidStr}`);
+            }
         }
-        
+
         return repo;
     }
 
@@ -86,39 +108,73 @@ class Repo extends EventEmitter {
     }
 
     /**
+     * Sign an unsigned commit object (if a signing callback is available) and
+     * return the final commit bytes/CID computed from the SIGNED bytes, per
+     * the atproto commit signing spec. Falls back to leaving the commit
+     * unsigned when no signCall/canonicalAccountId is configured (e.g. in
+     * tests), matching the historical unsigned behavior.
+     * @param {Object} unsignedCommit - Commit object without `sig`
+     * @param {string} rev - The commit's TID revision
+     * @returns {{ commit: Object, commitBlob: Uint8Array, commitCid: any }}
+     */
+    async _finalizeCommit(unsignedCommit, rev) {
+        let finalCommit = unsignedCommit;
+
+        if (this.signCall && this.canonicalAccountId) {
+            const unsignedBytes = await this.encodeCommit(unsignedCommit);
+            const { signatureBase64Url } = await this.signCall({
+                canonicalAccountId: this.canonicalAccountId,
+                did: this.did,
+                unsignedCommitBytesBase64: Buffer.from(unsignedBytes).toString('base64'),
+                rev
+            });
+            finalCommit = cleanObject({
+                ...unsignedCommit,
+                sig: Buffer.from(signatureBase64Url, 'base64url')
+            });
+        } else {
+            this.logger.warn(
+                `Repo ${this.did}: signing commit unsigned — no signCall/canonicalAccountId configured`
+            );
+        }
+
+        // commitCid MUST be computed from the final (signed, if available) bytes.
+        const commitBlob = await this.encodeCommit(finalCommit);
+        const commitCid = await hashToCid(commitBlob);
+
+        return { commit: finalCommit, commitBlob, commitCid };
+    }
+
+    /**
      * Create the initial commit for an empty repository
      */
     async createInitialCommit() {
         this.logger.info('Creating initial commit for repository:', this.did);
-        
+
         // Get the root node's CID and serialized data
         const entries = await this.tree.getEntries();
-        
+
         // For initial commit, data should be null if MST is empty
         let rootCid = null;
         let rootSerialized = null;
-        
+
         if (entries.length > 0) {
             rootCid = await this.tree.getPointer();
             const nodeData = await this.tree.serializeNodeData(entries);
             rootSerialized = await this.tree.encodeNodeData(nodeData);
         }
-        
-        const commit = cleanObject({
+
+        const initialRev = tidNow();
+        const unsignedCommit = cleanObject({
             version: 3,
             data: rootCid,
-            rev: tidNow(),
+            rev: initialRev,
             did: this.did,
             prev: null
         });
-        
-        const commitBlob = await this.encodeCommit(commit);
-        const commitCid = await hashToCid(commitBlob);
-        
-        // TODO: Add proper signing when signingKey is available
-        // const sig = await this.signCommit(commit);
-        // commit.sig = sig;
-        
+
+        const { commit, commitBlob, commitCid } = await this._finalizeCommit(unsignedCommit, initialRev);
+
         // Store commit in RDF
         await this.storeCommit(0, commitCid.toString(), commit);
         
@@ -150,51 +206,65 @@ class Repo extends EventEmitter {
         const prevCommit = latestCommit ? latestCommit.commit : null;
         
         const newCommitRev = tidNow();
-        
+
+        // BUGFIX: `data` and `prev` are CID-links per the commit spec and
+        // must stay real CID objects (not strings) so @ipld/dag-cbor encodes
+        // them as CBOR tag-42 links — the same class of bug as
+        // AtFirehoseEventEncoder.ts's `commit`/`ops[].cid` fields, just on
+        // the write side. `.toString()`-ing `data` and passing `prev` as a
+        // plain string (from the SPARQL-stored commitCid) produced commits
+        // that failed real-relay parsing ("expected byte array").
+        const multiformats = await import('multiformats');
+        const CID = multiformats.CID;
+        const prevCid = prevCommit?.cid ? CID.parse(prevCommit.cid) : null;
+
         // Create unsigned commit first (without signature)
-        const unsignedCommit = {
+        const unsignedCommit = cleanObject({
             version: 3,
-            data: (await this.tree.getPointer()).toString(),
+            data: await this.tree.getPointer(),
             rev: newCommitRev,
-            prev: prevCommit ? prevCommit.cid : null,
+            prev: prevCid,
             did: this.did
-        };
-        
-        // TODO: Add proper signing when signingKey is available
-        // const signature = await this.signCommit(unsignedCommit);
-        
-        // Create the final commit with signature and clean any undefined values
-        const commit = cleanObject({
-            ...unsignedCommit,
-            // sig: signature
         });
-        
-        const commitBytes = await this.encodeCommit(commit);
-        const commitCid = await hashToCid(commitBytes);
-        
+
+        const { commit, commitBlob: commitBytes, commitCid } = await this._finalizeCommit(unsignedCommit, newCommitRev);
+
         const recordKey = `${collection}/${rkey}`;
         const uri = `at://${this.did}/${recordKey}`;
-        
+
         // Store commit in RDF
         await this.storeCommit(prevCommitSeq + 1, commitCid.toString(), commit);
-        
+
         // Store commit block
         await this.storeBlock(commitCid.toString(), commitBytes);
-        
+
         // Store record reference
         await this.storeRecord(recordKey, valueCid.toString(), commitCid.toString());
-        
+
         // Update commit sequence
         this.commitSeq = prevCommitSeq + 1;
-        
+
         // Create firehose message
         const firehoseMsg = await this.createFirehoseMessage(
             collection, rkey, valueCid, commitCid, this.commitSeq, newCommitRev, referencedBlobs
         );
-        
+
         this.logger.info('Commit created successfully:', commitCid.toString());
-        
-        return { firehoseMsg, uri, cid: valueCid, commitCid: commitCid.toString(), commitSeq: this.commitSeq };
+
+        return {
+            firehoseMsg,
+            uri,
+            cid: valueCid,
+            commitCid: commitCid.toString(),
+            commitSeq: this.commitSeq,
+            rev: newCommitRev,
+            prevCommitCid: prevCommit ? prevCommit.cid : null,
+            // The PREVIOUS commit's MST root ("data" field) — distinct from
+            // prevCommitCid (the previous commit block's own CID). A relay
+            // needs this specifically for MST-inversion verification of
+            // non-genesis commits; see AtRepoDiffBuilder.ts (fedify-sidecar).
+            prevDataCid: prevCommit ? this._extractCidString(prevCommit.data) : null
+        };
     }
 
     /**
@@ -301,6 +371,51 @@ class Repo extends EventEmitter {
             dataset: this.did,
             webId: 'system'
         });
+    }
+
+    /**
+     * Fetch a block's decoded DAG-CBOR content by CID from Fuseki. This is
+     * the storage adapter MST.load() needs to lazily read tree nodes that
+     * aren't already in memory (see initialize()'s reload-on-restart path).
+     * @param {string|import('multiformats/cid').CID} cidOrString
+     * @returns {Promise<any>} decoded node data
+     */
+    async getBlock(cidOrString) {
+        const cidStr = typeof cidOrString === 'string' ? cidOrString : cidOrString.toString();
+        const query = `
+            PREFIX atproto: <https://atproto.com/ns#>
+            SELECT ?data
+            WHERE {
+                ?block a atproto:Block ;
+                       atproto:hasCid "${cidStr}" ;
+                       atproto:hasData ?data .
+            }
+            LIMIT 1
+        `;
+
+        const result = await this.storage('query', { query, dataset: this.did, webId: 'system' });
+        const bindings = Array.isArray(result) ? result : (result.results?.bindings || []);
+        if (bindings.length === 0) {
+            throw new Error(`MST block not found in Fuseki: ${cidStr}`);
+        }
+
+        const dataBase64 = bindings[0].data?.value ?? bindings[0].data;
+        const bytes = Buffer.from(dataBase64, 'base64');
+        const { dagCbor } = require('./atproto-utils');
+        return await dagCbor.decode(bytes);
+    }
+
+    /**
+     * Extract a plain CID string from a commit's `data`/`prev` field as
+     * stored (JSON.stringify'd) in RDF — a real CID's toJSON() produces
+     * { '/': '<cidstring>' }, so a round-tripped commit's data field looks
+     * like that object, not a plain string.
+     */
+    _extractCidString(value) {
+        if (!value) return null;
+        if (typeof value === 'string') return value;
+        if (typeof value === 'object' && value['/']) return value['/'];
+        return null;
     }
 
     /**

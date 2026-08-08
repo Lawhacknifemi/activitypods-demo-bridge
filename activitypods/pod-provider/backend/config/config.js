@@ -20,6 +20,12 @@ module.exports = {
   DEFAULT_LOCALE: process.env.SEMAPPS_DEFAULT_LOCALE,
   ENABLE_GROUPS: process.env.SEMAPPS_ENABLE_GROUPS === 'true',
   MAPBOX_ACCESS_TOKEN: process.env.SEMAPPS_MAPBOX_ACCESS_TOKEN,
+  // The fedify-sidecar's public URL — this is what serves the real ATProto
+  // XRPC/firehose surface (com.atproto.sync.subscribeRepos etc.), NOT
+  // BASE_URL above (which is this ActivityPods backend itself). This is
+  // what gets published as the `services.atproto_pds.endpoint` in a
+  // did:plc genesis operation, so it must be reachable by real relays.
+  ATPROTO_PDS_ENDPOINT: process.env.ATPROTO_PDS_ENDPOINT || 'http://localhost:8080',
   // Fuseki
   SPARQL_ENDPOINT: process.env.SEMAPPS_SPARQL_ENDPOINT,
   JENA_USER: process.env.SEMAPPS_JENA_USER,

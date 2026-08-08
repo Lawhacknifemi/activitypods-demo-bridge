@@ -13,10 +13,23 @@
  * Routes registered under /api/internal/social:
  *
  *   POST /outbox
- *        Body: { actorUri: string; activity: object }
+ *        Body: { actorUri: string; activity: object; targetProtocol?: 'all' | 'activitypods' | 'atproto' }
  *        → 201 { activityUri: string; activity: object }
  *        Post any ActivityPub activity to an actor's outbox.
  *        Handles Create(Note), Follow, Like, Announce, Undo, etc.
+ *        targetProtocol defaults to 'all' (mirrored to ATProto too, same as
+ *        always). Pass 'activitypods' to suppress the ATProto mirror for
+ *        this activity — see atproto.bridge's handleActivityPubPost, which
+ *        reads the marker this sets. Callers that want ATProto ONLY should
+ *        use POST /atproto-post instead of this route.
+ *
+ *   POST /atproto-post
+ *        Body: { actorUri: string; content: string; createdAt?: string;
+ *                tags?: {name,href}[]; attachments?: object[] }
+ *        → 201 { atUri: string; did: string }
+ *        Create an app.bsky.feed.post record directly, without creating any
+ *        ActivityPub resource or activity. For posts targeted at ATProto
+ *        only.
  *
  *   GET  /actor?actorUri={uri}
  *        → AP actor document (profile)
@@ -57,6 +70,8 @@ module.exports = {
     'activitypub.actor',
     'activitypub.collection',
     'auth.account',
+    'atproto',
+    'identitybindings',
   ],
 
   settings: {
@@ -124,7 +139,8 @@ module.exports = {
           };
         },
         aliases: {
-          'POST /outbox':      'internal-social-api.postToOutbox',
+          'POST /outbox':        'internal-social-api.postToOutbox',
+          'POST /atproto-post':  'internal-social-api.postAtprotoOnly',
           'GET  /actor':       'internal-social-api.getActor',
           'GET  /inbox':       'internal-social-api.getInbox',
           'GET  /outbox':      'internal-social-api.getOutbox',
@@ -151,6 +167,7 @@ module.exports = {
         const actorUri = this.requireString(ctx.params?.actorUri, 'actorUri');
         ctx.meta.dataset = this.getDataset(actorUri);
         const activity = ctx.params?.activity;
+        const targetProtocol = ctx.params?.targetProtocol === 'activitypods' ? 'activitypods' : 'all';
 
         if (!ctx.meta.isMasterCall && ctx.meta.authenticatedActorUri !== actorUri) {
           throw new MoleculerError('Forbidden: Token does not match requested actor', 403, 'FORBIDDEN');
@@ -167,28 +184,107 @@ module.exports = {
           actorUri,
           webId: 'system',
         });
+        this.logger.info("[postToOutbox] actor fetched:", actorUri, "actor keys:", Object.keys(actor || {}), "actor details:", JSON.stringify(actor, null, 2));
         if (!actor) {
           ctx.meta.$statusCode = 404;
           return { error: 'not_found', message: `Actor not found: ${actorUri}` };
         }
 
-        const outboxUri = actor.outbox || actor['as:outbox'];
+        const outboxUri = actor.outbox || actor['as:outbox'] || actor['https://www.w3.org/ns/activitystreams#outbox'] || actor['http://www.w3.org/ns/activitystreams#outbox'] || `${actorUri}/outbox`;
+        this.logger.info("[postToOutbox] determined outboxUri:", outboxUri);
         if (!outboxUri) {
           ctx.meta.$statusCode = 422;
           return { error: 'no_outbox', message: 'Actor has no outbox' };
         }
 
-        // Post to outbox as the actor (not as system — this enforces actor ownership)
+        // Post to outbox as the actor (not as system — this enforces actor ownership).
+        //
+        // targetProtocol === 'activitypods' attaches a full-URI-keyed marker
+        // onto the activity so atproto.bridge (which only sees the activity
+        // AFTER it round-trips through LDP persistence, via the
+        // activitypub.outbox.posted event) can tell this one should not be
+        // mirrored to ATProto. A plain short field name won't reliably
+        // survive that JSON-LD round trip without a declared context term;
+        // an absolute-IRI key does, regardless of context — see
+        // atproto.bridge.handleActivityPubPost for the read side.
         const posted = await ctx.call('activitypub.outbox.post', {
           collectionUri: outboxUri,
           accept: 'application/ld+json',
           ...activity,
+          ...(targetProtocol === 'activitypods'
+            ? { 'https://activitypods.org/ns#targetProtocol': 'activitypods' }
+            : {}),
         }, { meta: { webId: actorUri, dataset: this.getDataset(actorUri) } });
 
         ctx.meta.$statusCode = 201;
         return {
           activityUri: posted?.id || posted?.['@id'] || null,
           activity: posted,
+        };
+      },
+    },
+
+    // =========================================================================
+    // POST /atproto-post
+    // Body: { actorUri: string; content: string; createdAt?: string;
+    //         tags?: {name,href}[]; attachments?: object[] }
+    // Creates an app.bsky.feed.post record directly — no ActivityPub
+    // resource or activity is created at all. This is the correct handler
+    // for posts targeted at ATProto only; previously PostSyncWorker just
+    // silently dropped these instead of calling anything.
+    // =========================================================================
+    postAtprotoOnly: {
+      async handler(ctx) {
+        const actorUri = this.requireString(ctx.params?.actorUri, 'actorUri');
+        ctx.meta.dataset = this.getDataset(actorUri);
+
+        if (!ctx.meta.isMasterCall && ctx.meta.authenticatedActorUri !== actorUri) {
+          throw new MoleculerError('Forbidden: Token does not match requested actor', 403, 'FORBIDDEN');
+        }
+
+        this.validateHttpUrl(actorUri, 'actorUri');
+
+        const content = typeof ctx.params?.content === 'string' ? ctx.params.content : '';
+        if (!content.trim()) {
+          throw new MoleculerError('content is required', 400, 'INVALID_INPUT');
+        }
+
+        const binding = await ctx.call('identitybindings.getByCanonicalAccountId', {
+          canonicalAccountId: actorUri,
+        });
+        if (!binding || !binding.atprotoDid) {
+          ctx.meta.$statusCode = 422;
+          return { error: 'no_atproto_identity', message: `Actor has no linked ATProto DID: ${actorUri}` };
+        }
+
+        const tags = Array.isArray(ctx.params?.tags) ? ctx.params.tags : undefined;
+        const attachment = Array.isArray(ctx.params?.attachments) && ctx.params.attachments.length > 0
+          ? ctx.params.attachments
+          : undefined;
+
+        // Same record shape atproto.bridge's convertActivityPubToAtproto
+        // builds for a Create(Note) — kept consistent so both entry points
+        // produce interchangeable app.bsky.feed.post records.
+        const record = {
+          $type: 'app.bsky.feed.post',
+          text: content,
+          createdAt: typeof ctx.params?.createdAt === 'string' ? ctx.params.createdAt : new Date().toISOString(),
+          ...(attachment && { attachment }),
+          ...(tags && tags.length > 0 && { tag: tags }),
+        };
+
+        const created = await ctx.call('atproto.createRecord', {
+          did: binding.atprotoDid,
+          canonicalAccountId: actorUri,
+          collection: 'app.bsky.feed.post',
+          record,
+        });
+
+        ctx.meta.$statusCode = 201;
+        return {
+          atUri: created?.uri || null,
+          did: binding.atprotoDid,
+          record: created,
         };
       },
     },

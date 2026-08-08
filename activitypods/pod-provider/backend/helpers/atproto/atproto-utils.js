@@ -81,6 +81,20 @@ function cleanObject(obj) {
     if (typeof obj !== 'object') {
         return obj;
     }
+    // BUGFIX: CID and Buffer/Uint8Array values (e.g. a commit's `data`/`prev`
+    // CID-link fields, or a `sig` byte string) must be returned as-is, not
+    // recursed into via Object.entries() below — that rebuilds them as
+    // plain objects, stripping the class identity @ipld/dag-cbor relies on
+    // to encode CIDs as proper tag-42 CID-links and Uint8Arrays as CBOR
+    // byte strings. Without this, every CID/Buffer passed through
+    // cleanObject silently became an unrecognizable plain object, which is
+    // why relays failed to parse commit blocks ("expected byte array").
+    if (ArrayBuffer.isView(obj) || obj instanceof Uint8Array) {
+        return obj;
+    }
+    if (obj?.constructor?.name === 'CID' || typeof obj?.asCID !== 'undefined') {
+        return obj;
+    }
     if (Array.isArray(obj)) {
         return obj.map(cleanObject);
     }
@@ -108,6 +122,10 @@ module.exports = {
         encode: async (obj) => {
             await initModules();
             return dagCbor.encode(obj);
+        },
+        decode: async (bytes) => {
+            await initModules();
+            return dagCbor.decode(bytes);
         }
     }
 };
