@@ -25,7 +25,7 @@ const AtprotoService = {
     // TODO: This is a basic implementation - will be enhanced later
     async createRecord(ctx) {
       // Handle both direct calls and REST API calls
-      let { collection, record, rkey, did, canonicalAccountId } = ctx.params;
+      let { collection, record, rkey, did, canonicalAccountId, canonicalRefId } = ctx.params;
 
       // Debug: Log what we're receiving
       this.logger.info('=== DEBUG: createRecord called ===');
@@ -138,6 +138,7 @@ const AtprotoService = {
         <${recordUri}> <https://www.w3.org/ns/activitystreams#published> "${new Date().toISOString()}"^^<http://www.w3.org/2001/XMLSchema#dateTime> .
         <${recordUri}> <https://atproto.com/ns#did> "${did}" .
         <${recordUri}> <https://atproto.com/ns#recordData> "${JSON.stringify(cleanedRecord).replace(/"/g, '\\"')}" .
+        ${canonicalRefId ? `<${recordUri}> <https://atproto.com/ns#canonicalRefId> "${String(canonicalRefId).replace(/"/g, '\\"')}" .` : ''}
       `;
       
       try {
@@ -238,6 +239,42 @@ const AtprotoService = {
         this.logger.error('Failed to store record:', error);
         throw new Error(`Failed to store record: ${error.message}`);
       }
+    },
+
+    /**
+     * Resolves the real record CID for whatever AT record was created with
+     * a given canonicalRefId (see createRecord's canonicalRefId param) —
+     * the correlation needed to build a proper reply strongRef ({uri, cid})
+     * instead of a placeholder CID, since AT record identity (rkey/CID) has
+     * no inherent relationship to the ActivityPub URI a reply is made
+     * against.
+     */
+    async getRecordCidByCanonicalRefId(ctx) {
+      const { did, canonicalRefId } = ctx.params;
+      if (!did || !canonicalRefId) {
+        throw new Error('Missing required parameters: did, canonicalRefId');
+      }
+
+      const query = `
+        PREFIX atproto: <https://atproto.com/ns#>
+        SELECT ?cid WHERE {
+          ?r atproto:canonicalRefId "${String(canonicalRefId).replace(/"/g, '\\"')}" ;
+             atproto:hasCid ?cid .
+        }
+        LIMIT 1
+      `;
+
+      const result = await ctx.call('triplestore.query', {
+        query,
+        dataset: did,
+        webId: 'system'
+      });
+
+      const bindings = Array.isArray(result) ? result : (result.results?.bindings || []);
+      if (bindings.length === 0) {
+        return { cid: null };
+      }
+      return { cid: bindings[0].cid?.value || null };
     },
 
     // Enhanced getRecord with MST lookup

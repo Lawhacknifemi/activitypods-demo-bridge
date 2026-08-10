@@ -26,11 +26,22 @@
  *   POST /atproto-post
  *        Body: { actorUri: string; content: string; createdAt?: string;
  *                tags?: {name,href}[]; attachments?: object[];
- *                replyToUri?: string }
+ *                canonicalRefId?: string;
+ *                replyToUri?: string; replyToCid?: string }
  *        → 201 { atUri: string; did: string }
  *        Create an app.bsky.feed.post record directly, without creating any
  *        ActivityPub resource or activity. For posts (and replies, via
- *        replyToUri) targeted at ATProto only.
+ *        replyToUri + replyToCid — both required together, or neither is
+ *        used) targeted at ATProto only. canonicalRefId correlates this
+ *        record back to an ActivityPub object URI, so a later reply to it
+ *        can resolve its real CID via GET /record-cid below.
+ *
+ *   GET  /record-cid?actorUri={uri}&canonicalRefId={apObjectUri}
+ *        → 200 { cid: string | null }
+ *        Resolves the real AT record CID for whatever record was created
+ *        against a given ActivityPub object URI. Used to build a proper
+ *        reply strongRef before calling /outbox or /atproto-post — a
+ *        strongRef needs the parent's real CID, not just its URI.
  *
  *   GET  /actor?actorUri={uri}
  *        → AP actor document (profile)
@@ -142,6 +153,7 @@ module.exports = {
         aliases: {
           'POST /outbox':        'internal-social-api.postToOutbox',
           'POST /atproto-post':  'internal-social-api.postAtprotoOnly',
+          'GET  /record-cid':    'internal-social-api.getRecordCid',
           'GET  /actor':       'internal-social-api.getActor',
           'GET  /inbox':       'internal-social-api.getInbox',
           'GET  /outbox':      'internal-social-api.getOutbox',
@@ -265,25 +277,29 @@ module.exports = {
         const replyToUri = typeof ctx.params?.replyToUri === 'string' && ctx.params.replyToUri.trim()
           ? ctx.params.replyToUri.trim()
           : undefined;
+        // The caller (fedify-sidecar's /at/reply) resolves this via
+        // GET /record-cid below before calling here — a reply strongRef
+        // needs the parent's real record CID, not just its URI. If the
+        // caller couldn't resolve one (e.g. the parent was never mirrored
+        // to AT), replyToCid is absent and the reply field is omitted
+        // entirely rather than shipped with a fake CID.
+        const replyToCid = typeof ctx.params?.replyToCid === 'string' && ctx.params.replyToCid.trim()
+          ? ctx.params.replyToCid.trim()
+          : undefined;
 
         // Same record shape atproto.bridge's convertActivityPubToAtproto
         // builds for a Create(Note) — kept consistent so both entry points
-        // produce interchangeable app.bsky.feed.post records. Note the
-        // placeholder CID on the reply pointer: resolving the parent's
-        // real record CID for proper AT-side thread verification isn't
-        // implemented anywhere in this codebase yet (the native AP→AT
-        // bridge has the exact same limitation) — this keeps the two
-        // paths consistent rather than fixing it in only one place.
+        // produce interchangeable app.bsky.feed.post records.
         const record = {
           $type: 'app.bsky.feed.post',
           text: content,
           createdAt: typeof ctx.params?.createdAt === 'string' ? ctx.params.createdAt : new Date().toISOString(),
           ...(attachment && { attachment }),
           ...(tags && tags.length > 0 && { tag: tags }),
-          ...(replyToUri && {
+          ...(replyToUri && replyToCid && {
             reply: {
-              root: { uri: replyToUri, cid: 'bafyreidplaceholder' },
-              parent: { uri: replyToUri, cid: 'bafyreidplaceholder' }
+              root: { uri: replyToUri, cid: replyToCid },
+              parent: { uri: replyToUri, cid: replyToCid }
             }
           }),
         };
@@ -292,6 +308,7 @@ module.exports = {
           did: binding.atprotoDid,
           canonicalAccountId: actorUri,
           collection: 'app.bsky.feed.post',
+          canonicalRefId: ctx.params?.canonicalRefId,
           record,
         });
 
@@ -301,6 +318,48 @@ module.exports = {
           did: binding.atprotoDid,
           record: created,
         };
+      },
+    },
+
+    // =========================================================================
+    // GET /record-cid?actorUri={uri}&canonicalRefId={apObjectUri}
+    // Resolves the real AT record CID for whatever record was created
+    // against the given ActivityPub object URI (see atproto.createRecord's
+    // canonicalRefId param). Used by fedify-sidecar's /at/reply to build a
+    // real strongRef {uri, cid} instead of a placeholder CID when replying.
+    // Returns { cid: null } — not an error — when actorUri has no linked
+    // DID, or no AT record was ever created for that URI (e.g. it's
+    // AP-only); callers should treat that as "post as standalone on AT",
+    // not retry.
+    // =========================================================================
+    getRecordCid: {
+      async handler(ctx) {
+        const actorUri = this.requireString(
+          ctx.params?.actorUri ?? ctx.meta.queryString?.actorUri,
+          'actorUri',
+        );
+        const canonicalRefId = this.requireString(
+          ctx.params?.canonicalRefId ?? ctx.meta.queryString?.canonicalRefId,
+          'canonicalRefId',
+        );
+
+        this.validateHttpUrl(actorUri, 'actorUri');
+
+        const binding = await ctx.call('identitybindings.getByCanonicalAccountId', {
+          canonicalAccountId: actorUri,
+        });
+        if (!binding || !binding.atprotoDid) {
+          ctx.meta.$statusCode = 200;
+          return { cid: null };
+        }
+
+        const { cid } = await ctx.call('atproto.getRecordCidByCanonicalRefId', {
+          did: binding.atprotoDid,
+          canonicalRefId,
+        });
+
+        ctx.meta.$statusCode = 200;
+        return { cid: cid || null };
       },
     },
 

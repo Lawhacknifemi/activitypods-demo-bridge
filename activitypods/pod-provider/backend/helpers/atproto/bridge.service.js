@@ -138,16 +138,29 @@ const BridgeService = {
       // 2. Handle Create Note / Reply
       if (activity.type === 'Create' && activity.object && activity.object.type === 'Note') {
         const note = activity.object;
+
+        // A reply strongRef needs the parent's real record CID, not just
+        // its URI — resolveRecordCidForApUri looks that up via the
+        // canonicalRefId correlation createRecord now stores. If nothing
+        // resolves (parent was never mirrored to AT, e.g. it's AP-only),
+        // the reply field is omitted entirely rather than shipped with a
+        // fake CID — a strongRef with a CID that doesn't resolve to
+        // anything is a spec violation, not a harmless placeholder.
+        const replyCid = note.inReplyTo ? await this.resolveRecordCidForApUri(note.inReplyTo) : null;
+        if (note.inReplyTo && !replyCid) {
+          this.logger.warn(`Bridge: no AT-side record found for reply parent ${note.inReplyTo} — posting as standalone on ATProto`);
+        }
+
         const atprotoPost = {
           $type: 'app.bsky.feed.post',
           text: note.content || '',
           createdAt: note.published || activity.published || new Date().toISOString(),
           ...(note.attachment && { attachment: note.attachment }),
           ...(note.tag && { tag: note.tag }),
-          ...(note.inReplyTo && {
+          ...(note.inReplyTo && replyCid && {
             reply: {
-              root: { uri: note.inReplyTo, cid: 'bafyreidplaceholder' },
-              parent: { uri: note.inReplyTo, cid: 'bafyreidplaceholder' }
+              root: { uri: note.inReplyTo, cid: replyCid },
+              parent: { uri: note.inReplyTo, cid: replyCid }
             }
           })
         };
@@ -157,7 +170,10 @@ const BridgeService = {
           canonicalAccountId: actorUri,
           collection: 'app.bsky.feed.post',
           record: atprotoPost,
-          rkey: this.generateRkeyFromActivity(activity)
+          rkey: this.generateRkeyFromActivity(activity),
+          // Lets a future reply TO this post resolve its real CID the
+          // same way, instead of needing yet another correlation path.
+          canonicalRefId: note.id
         };
       }
 
@@ -367,6 +383,34 @@ const BridgeService = {
         return pathParts[pathParts.length - 1] || `post-${Date.now()}`;
       }
       return `post-${Date.now()}`;
+    },
+
+    /**
+     * Resolves the real AT record CID for whatever record corresponds to
+     * an ActivityPub object URI (e.g. a reply's parent), via the
+     * canonicalRefId correlation createRecord stores. Returns null if the
+     * parent's author has no DID, or no AT record was ever created for it
+     * (e.g. it's AP-only) — callers should treat null as "don't build a
+     * reply strongRef", not fall back to a placeholder.
+     */
+    async resolveRecordCidForApUri(apUri) {
+      try {
+        const parsed = new URL(apUri);
+        const pathParts = parsed.pathname.replace(/^\//, '').split('/');
+        const parentActorUri = `${parsed.protocol}//${parsed.host}/${pathParts[0]}`;
+
+        const parentDid = await this.broker.call('atproto.bridge.getDidForActor', { actorUri: parentActorUri });
+        if (!parentDid) return null;
+
+        const { cid } = await this.broker.call('atproto.getRecordCidByCanonicalRefId', {
+          did: parentDid,
+          canonicalRefId: apUri
+        });
+        return cid || null;
+      } catch (error) {
+        this.logger.warn(`Bridge: failed to resolve record CID for ${apUri}:`, error.message);
+        return null;
+      }
     }
   }
 };
