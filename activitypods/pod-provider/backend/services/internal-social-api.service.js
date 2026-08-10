@@ -36,6 +36,15 @@
  *        record back to an ActivityPub object URI, so a later reply to it
  *        can resolve its real CID via GET /record-cid below.
  *
+ *   POST /atproto-record
+ *        Body: { actorUri: string; collection: string; record: object;
+ *                canonicalRefId?: string }
+ *        → 201 { atUri: string; did: string }
+ *        Creates an arbitrary AT record directly — the ATProto-only path
+ *        for record types other than app.bsky.feed.post (likes, reposts).
+ *        Callers resolve any subject strongRef's real CID themselves via
+ *        GET /record-cid first; this endpoint takes the record as-is.
+ *
  *   GET  /record-cid?actorUri={uri}&canonicalRefId={apObjectUri}
  *        → 200 { cid: string | null }
  *        Resolves the real AT record CID for whatever record was created
@@ -153,6 +162,7 @@ module.exports = {
         aliases: {
           'POST /outbox':        'internal-social-api.postToOutbox',
           'POST /atproto-post':  'internal-social-api.postAtprotoOnly',
+          'POST /atproto-record':'internal-social-api.postAtprotoRecord',
           'GET  /record-cid':    'internal-social-api.getRecordCid',
           'GET  /actor':       'internal-social-api.getActor',
           'GET  /inbox':       'internal-social-api.getInbox',
@@ -308,6 +318,62 @@ module.exports = {
           did: binding.atprotoDid,
           canonicalAccountId: actorUri,
           collection: 'app.bsky.feed.post',
+          canonicalRefId: ctx.params?.canonicalRefId,
+          record,
+        });
+
+        ctx.meta.$statusCode = 201;
+        return {
+          atUri: created?.uri || null,
+          did: binding.atprotoDid,
+          record: created,
+        };
+      },
+    },
+
+    // =========================================================================
+    // POST /atproto-record
+    // Body: { actorUri: string; collection: string; record: object;
+    //         canonicalRefId?: string }
+    // → 201 { atUri: string; did: string }
+    // Creates an arbitrary AT record directly (no ActivityPub resource or
+    // activity) — the ATProto-only counterpart for record types other than
+    // app.bsky.feed.post, e.g. app.bsky.feed.like / app.bsky.feed.repost.
+    // postAtprotoOnly stays post-specific (it builds the record shape
+    // itself, including replies); this one takes an already-built record
+    // as-is, since a like/repost's shape is trivial and callers already
+    // have to resolve the subject's real CID themselves beforehand (see
+    // GET /record-cid) — there's nothing this endpoint needs to compute.
+    // =========================================================================
+    postAtprotoRecord: {
+      async handler(ctx) {
+        const actorUri = this.requireString(ctx.params?.actorUri, 'actorUri');
+        ctx.meta.dataset = this.getDataset(actorUri);
+
+        if (!ctx.meta.isMasterCall && ctx.meta.authenticatedActorUri !== actorUri) {
+          throw new MoleculerError('Forbidden: Token does not match requested actor', 403, 'FORBIDDEN');
+        }
+
+        this.validateHttpUrl(actorUri, 'actorUri');
+
+        const collection = this.requireString(ctx.params?.collection, 'collection');
+        const record = ctx.params?.record;
+        if (!record || typeof record !== 'object' || Array.isArray(record)) {
+          throw new MoleculerError('record must be an object', 400, 'INVALID_INPUT');
+        }
+
+        const binding = await ctx.call('identitybindings.getByCanonicalAccountId', {
+          canonicalAccountId: actorUri,
+        });
+        if (!binding || !binding.atprotoDid) {
+          ctx.meta.$statusCode = 422;
+          return { error: 'no_atproto_identity', message: `Actor has no linked ATProto DID: ${actorUri}` };
+        }
+
+        const created = await ctx.call('atproto.createRecord', {
+          did: binding.atprotoDid,
+          canonicalAccountId: actorUri,
+          collection,
           canonicalRefId: ctx.params?.canonicalRefId,
           record,
         });

@@ -119,6 +119,18 @@ const BridgeService = {
         const targetUri = typeof activity.object === 'string' ? activity.object : activity.object?.id;
         if (!targetUri) return null;
 
+        // Same strongRef requirement as a reply's parent — subject.cid
+        // has to be the liked post's real record CID, not a placeholder.
+        // If the liked post has no AT record (e.g. it's AP-only), there's
+        // nothing valid to reference: skip the mirror entirely rather
+        // than create a like record pointing at a CID that resolves to
+        // nothing.
+        const subjectCid = await this.resolveRecordCidForApUri(targetUri);
+        if (!subjectCid) {
+          this.logger.warn(`Bridge: no AT-side record found for liked post ${targetUri} — skipping ATProto mirror`);
+          return null;
+        }
+
         return {
           did,
           canonicalAccountId: actorUri,
@@ -127,7 +139,7 @@ const BridgeService = {
             $type: 'app.bsky.feed.like',
             subject: {
               uri: targetUri,
-              cid: activity.object?.cid || 'bafyreidplaceholder'
+              cid: subjectCid
             },
             createdAt: activity.published || new Date().toISOString()
           },
@@ -182,6 +194,14 @@ const BridgeService = {
         const targetUri = typeof activity.object === 'string' ? activity.object : activity.object?.id;
         if (!targetUri) return null;
 
+        // Same strongRef requirement as Like above — skip the mirror
+        // rather than reference a CID that resolves to nothing.
+        const subjectCid = await this.resolveRecordCidForApUri(targetUri);
+        if (!subjectCid) {
+          this.logger.warn(`Bridge: no AT-side record found for reposted post ${targetUri} — skipping ATProto mirror`);
+          return null;
+        }
+
         return {
           did,
           canonicalAccountId: actorUri,
@@ -190,7 +210,7 @@ const BridgeService = {
             $type: 'app.bsky.feed.repost',
             subject: {
               uri: targetUri,
-              cid: activity.object?.cid || 'bafyreidplaceholder'
+              cid: subjectCid
             },
             createdAt: activity.published || new Date().toISOString()
           },
