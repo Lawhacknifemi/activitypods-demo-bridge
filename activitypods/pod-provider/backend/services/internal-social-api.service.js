@@ -25,11 +25,12 @@
  *
  *   POST /atproto-post
  *        Body: { actorUri: string; content: string; createdAt?: string;
- *                tags?: {name,href}[]; attachments?: object[] }
+ *                tags?: {name,href}[]; attachments?: object[];
+ *                replyToUri?: string }
  *        → 201 { atUri: string; did: string }
  *        Create an app.bsky.feed.post record directly, without creating any
- *        ActivityPub resource or activity. For posts targeted at ATProto
- *        only.
+ *        ActivityPub resource or activity. For posts (and replies, via
+ *        replyToUri) targeted at ATProto only.
  *
  *   GET  /actor?actorUri={uri}
  *        → AP actor document (profile)
@@ -261,16 +262,30 @@ module.exports = {
         const attachment = Array.isArray(ctx.params?.attachments) && ctx.params.attachments.length > 0
           ? ctx.params.attachments
           : undefined;
+        const replyToUri = typeof ctx.params?.replyToUri === 'string' && ctx.params.replyToUri.trim()
+          ? ctx.params.replyToUri.trim()
+          : undefined;
 
         // Same record shape atproto.bridge's convertActivityPubToAtproto
         // builds for a Create(Note) — kept consistent so both entry points
-        // produce interchangeable app.bsky.feed.post records.
+        // produce interchangeable app.bsky.feed.post records. Note the
+        // placeholder CID on the reply pointer: resolving the parent's
+        // real record CID for proper AT-side thread verification isn't
+        // implemented anywhere in this codebase yet (the native AP→AT
+        // bridge has the exact same limitation) — this keeps the two
+        // paths consistent rather than fixing it in only one place.
         const record = {
           $type: 'app.bsky.feed.post',
           text: content,
           createdAt: typeof ctx.params?.createdAt === 'string' ? ctx.params.createdAt : new Date().toISOString(),
           ...(attachment && { attachment }),
           ...(tags && tags.length > 0 && { tag: tags }),
+          ...(replyToUri && {
+            reply: {
+              root: { uri: replyToUri, cid: 'bafyreidplaceholder' },
+              parent: { uri: replyToUri, cid: 'bafyreidplaceholder' }
+            }
+          }),
         };
 
         const created = await ctx.call('atproto.createRecord', {
