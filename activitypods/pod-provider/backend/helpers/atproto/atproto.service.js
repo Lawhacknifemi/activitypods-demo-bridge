@@ -277,6 +277,36 @@ const AtprotoService = {
       return { cid: bindings[0].cid?.value || null };
     },
 
+    /**
+     * Real collections present in a DID's repo — for
+     * com.atproto.repo.describeRepo, whose sidecar-side route previously
+     * read this from the same stale Redis registry as getRecord/
+     * listRecords and fell back to a generic default list when empty.
+     */
+    async listCollections(ctx) {
+      const did = ctx.params.did;
+      if (!did) {
+        throw new Error('Missing required parameter: did');
+      }
+
+      const query = `
+        PREFIX atproto: <https://atproto.com/ns#>
+        SELECT DISTINCT ?collection WHERE {
+          ?r a atproto:Record ; atproto:hasCollection ?collection .
+        }
+      `;
+
+      try {
+        const result = await ctx.call('triplestore.query', { query, dataset: did, webId: 'system' });
+        const bindings = Array.isArray(result) ? result : (result.results?.bindings || []);
+        return { collections: bindings.map(b => b.collection?.value || b.collection).filter(Boolean) };
+      } catch (error) {
+        // Dataset not created yet (no records ever written for this DID) —
+        // same "not an error" case listRecords already treats this way.
+        return { collections: [] };
+      }
+    },
+
     // Enhanced getRecord with MST lookup
     async getRecord(ctx) {
       // Handle both direct calls and REST API calls
@@ -295,23 +325,17 @@ const AtprotoService = {
       }
 
       try {
-        // Get repository for this DID
-        let repo = this.settings.repositories.get(did);
-        if (!repo) {
-          throw new Error(`Repository not found for DID: ${did}`);
-        }
-
-        // Look up record in MST
+        // Read from Fuseki directly rather than requiring the record's
+        // repo to already be warm in this.settings.repositories — that
+        // in-memory Map only ever gets populated by createRecord in the
+        // current process's own lifetime, so getRecord would throw
+        // "Repository not found" for any DID that hasn't been written to
+        // since the last restart, even though the record is durably
+        // sitting in Fuseki the whole time. listRecords (below) already
+        // reads Fuseki-only for the same reason; this makes getRecord
+        // consistent with it instead of being the one read path that
+        // silently depends on process memory.
         const recordKey = `${collection}/${rkey}`;
-        const mstEntry = await repo.tree.get(recordKey);
-        
-        if (!mstEntry) {
-          throw new Error(`Record not found: ${recordKey}`);
-        }
-
-        this.logger.info('Found record in MST:', mstEntry);
-
-        // Also get from RDF for additional metadata
         const query = `
           PREFIX atproto: <https://atproto.com/ns#>
           PREFIX as: <https://www.w3.org/ns/activitystreams#>
@@ -336,29 +360,31 @@ const AtprotoService = {
           webId: 'system'
         });
 
-        let rdfMetadata = {};
-        let recordValue = null;
         const bindings = Array.isArray(result) ? result : (result.results?.bindings || []);
-        if (bindings.length > 0) {
-          const record = bindings[0];
-          rdfMetadata = {
-            createdAt: record.createdAt?.value || record.createdAt,
-            commitCid: record.commitCid?.value || record.commitCid,
-            commitSeq: parseInt(record.commitSeq?.value || record.commitSeq)
-          };
-          const rawRecordData = record.recordData?.value || record.recordData;
-          if (rawRecordData) {
-            try {
-              recordValue = JSON.parse(rawRecordData);
-            } catch (e) {
-              this.logger.warn('Failed to parse recordData:', rawRecordData);
-            }
+        if (bindings.length === 0) {
+          throw new Error(`Record not found: ${recordKey}`);
+        }
+
+        const record = bindings[0];
+        const cid = record.cid?.value || record.cid;
+        const rdfMetadata = {
+          createdAt: record.createdAt?.value || record.createdAt,
+          commitCid: record.commitCid?.value || record.commitCid,
+          commitSeq: parseInt(record.commitSeq?.value || record.commitSeq)
+        };
+        let recordValue = null;
+        const rawRecordData = record.recordData?.value || record.recordData;
+        if (rawRecordData) {
+          try {
+            recordValue = JSON.parse(rawRecordData);
+          } catch (e) {
+            this.logger.warn('Failed to parse recordData:', rawRecordData);
           }
         }
 
         return {
           uri: `at://${did}/${recordKey}`,
-          cid: mstEntry,
+          cid,
           value: recordValue,
           createdAt: rdfMetadata.createdAt || new Date().toISOString(),
           commitCid: rdfMetadata.commitCid,
@@ -671,10 +697,15 @@ const AtprotoService = {
           })
           .map(([uri, data]) => {
             const recordData = JSON.parse(data['https://atproto.com/ns#recordData'] || '{}');
+            const recordRkey = data['https://atproto.com/ns#hasRkey'];
             return {
-              uri: uri,
+              // getRecord already constructs a real at://did/collection/rkey
+              // URI; this used the RDF subject's own internal admin URI
+              // (${baseUri}/atproto/...) instead, which isn't a valid AT
+              // URI at all — fixed to match getRecord's shape.
+              uri: `at://${did}/${collection}/${recordRkey}`,
               cid: data['https://atproto.com/ns#hasCid'],
-              rkey: data['https://atproto.com/ns#hasRkey'],
+              rkey: recordRkey,
               value: recordData,
               createdAt: data['https://www.w3.org/ns/activitystreams#published']
             };
