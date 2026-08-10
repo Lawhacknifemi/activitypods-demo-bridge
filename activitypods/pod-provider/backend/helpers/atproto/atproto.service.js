@@ -278,6 +278,29 @@ const AtprotoService = {
     },
 
     /**
+     * Full repo CAR export, for com.atproto.sync.getRepo (relay backfill /
+     * initial sync). Repo.getCheckout() already does the real work — it's
+     * the same method createRecord already calls to build the CAR slice
+     * published to RedPanda for every commit — this just exposes it over
+     * HTTP for the sidecar to call. Doesn't need Repo.initialize()'s full
+     * tree-reload path: getCheckout and getLatestCommit both read Fuseki
+     * directly and never touch this.tree, so a throwaway Repo instance is
+     * enough regardless of whether one's already warm in memory.
+     */
+    async getCheckout(ctx) {
+      const did = ctx.params.did;
+      if (!did) {
+        throw new Error('Missing required parameter: did');
+      }
+
+      const storageCall = (action, params) => ctx.call(`triplestore.${action}`, params);
+      const repo = new Repo(did, storageCall, null, null, null);
+
+      const carBytes = await repo.getCheckout(ctx.params.commit || null);
+      return { carBase64: carBytes.toString('base64') };
+    },
+
+    /**
      * Real collections present in a DID's repo — for
      * com.atproto.repo.describeRepo, whose sidecar-side route previously
      * read this from the same stale Redis registry as getRecord/

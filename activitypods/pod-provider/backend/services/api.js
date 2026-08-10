@@ -102,7 +102,8 @@ module.exports = {
           'PUT /record/:did/:collection/:rkey': 'atproto.updateRecord',
           'DELETE /record/:did/:collection/:rkey': 'atproto.deleteRecord',
           'GET /record/:did/:collection': 'atproto.listRecords',
-          'GET /collections/:did': 'atproto.listCollections'
+          'GET /collections/:did': 'atproto.listCollections',
+          'GET /checkout/:did': 'atproto.getCheckout'
         },
         opts: { parseParams: true }
       },
