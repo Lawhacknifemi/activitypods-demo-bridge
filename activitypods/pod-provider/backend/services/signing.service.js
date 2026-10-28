@@ -6,6 +6,7 @@
 const crypto = require("crypto");
 const { URL } = require("url");
 const { MoleculerError } = require("moleculer").Errors;
+const { KEY_TYPES } = require("@semapps/crypto");
 
 // ============================================================================
 // Utility Functions
@@ -196,15 +197,18 @@ function signSecp256k1(privateKeyPem, dataBytes) {
 module.exports = {
   name: "signing",
 
-  // BUGFIX: "actors" is not a registered service anywhere in this backend, so
-  // this service was permanently stuck at "Waiting for service(s)..." and
-  // NONE of its actions (including signAtprotoCommit/signAtprotoPlcOp/
-  // getAtprotoPublicKey, which don't call "actors" at all) could ever
-  // register. signHttpRequestsBatch's actor-resolution calls
-  // (ctx.call('actors.resolveWebIdForActor'/'actors.getPublicKeyId')) are a
-  // pre-existing separate gap — presumably that action's own real dependency
-  // — left as-is/out of scope here; removing the blanket startup dependency
-  // only unblocks the actions that don't actually need it.
+  // BUGFIX: "actors" was never a registered service anywhere in this backend
+  // (it doesn't exist — there's no separate actor-registry service in this
+  // stack), so this service was permanently stuck at "Waiting for
+  // service(s)..." and NONE of its actions could ever register. Fixed by
+  // dropping it from `dependencies` (it was never real) and, in
+  // signHttpRequestsBatch below, replacing the two dead calls
+  // (`actors.resolveWebIdForActor` / `actors.getPublicKeyId`) with the same
+  // model the native, already-working `remotePost` delivery queue uses (see
+  // @semapps/activitypub's outbox.js -> `signature.generateSignatureHeaders`):
+  // in this system actorUri *is* the webId (there is no indirection to
+  // resolve), and the keyId embedded in the Signature header is that same
+  // raw actor/webId URI — not a separate `#fragment` lookup.
   dependencies: ["keys", "activitypub.actor", "identitybindings"],
 
   settings: {
@@ -309,12 +313,15 @@ module.exports = {
             continue;
           }
 
-          // Resolve private key (authority remains here - keys never leave ActivityPods)
-          let keyPair;
+          // Resolve private key (authority remains here - keys never leave ActivityPods).
+          // actorUri IS the webId in this stack (see dependencies comment above) —
+          // getOrCreateWebIdKeys returns an array of key resources; we want the RSA
+          // one, the same key type/predicate the native remotePost queue signs with.
+          let privateKeyPem;
           try {
-            // Resolve actorUri -> webId if they differ in your stack
-            const webId = await ctx.call("actors.resolveWebIdForActor", { actorUri });
-            keyPair = await ctx.call("keys.getOrCreateWebIdKeys", { webId });
+            const webId = actorUri;
+            const [key] = await ctx.call("keys.getOrCreateWebIdKeys", { webId, keyType: KEY_TYPES.RSA });
+            privateKeyPem = key?.privateKeyPem;
           } catch (e) {
             for (const r of items) {
               results.push(this._err(r, "KEY_UNAVAILABLE", e?.message || "key lookup failed", true));
@@ -322,27 +329,22 @@ module.exports = {
             continue;
           }
 
-          if (!keyPair?.privateKey) {
+          if (!privateKeyPem) {
             for (const r of items) {
               results.push(this._err(r, "KEY_UNAVAILABLE", "privateKey missing", true));
             }
             continue;
           }
 
-          // Resolve keyId authoritatively (signer-controlled, NOT hardcoded by caller)
-          let keyId;
-          try {
-            keyId = await ctx.call("actors.getPublicKeyId", { actorUri });
-          } catch (e) {
-            for (const r of items) {
-              results.push(this._err(r, "KEY_UNAVAILABLE", e?.message || "keyId lookup failed", true));
-            }
-            continue;
-          }
+          // keyId: the same raw actor/webId URI the native remotePost queue signs
+          // with (`signature.generateSignatureHeaders` passes `keyId: actorUri`,
+          // no separate fragment/registry lookup) — remote verifiers dereference
+          // this URI directly to fetch `publicKey.publicKeyPem` off the actor doc.
+          const keyId = actorUri;
 
           // Sign each request in this actor's batch
           for (const r of items) {
-            results.push(await this._signOne(ctx, actorUri, keyId, keyPair.privateKey, r));
+            results.push(await this._signOne(ctx, actorUri, keyId, privateKeyPem, r));
           }
         }
 
