@@ -23,6 +23,8 @@ module.exports = (settings, privateJwk, errors) => ({
   extraClientMetadata: {
     properties: ['requested_rights', 'optional_rights'],
     validator(_ctx, key, value) {
+      // oidc-provider invokes this for every extra property, including ones the client did not send.
+      if (value === undefined || value === null) return;
       const message = validateRightsMetadata(key, value);
       if (message) {
         throw errors?.InvalidClientMetadata ? new errors.InvalidClientMetadata(message) : new Error(message);

@@ -1,4 +1,6 @@
 const { tidNow, hashToCid, cleanObject, dagCbor, MST, MemoryStorage, Repo } = require('../../helpers/atproto/atproto-utils');
+const { Errors: WebErrors } = require('moleculer-web');
+const { MoleculerError } = require('moleculer').Errors;
 
 const AtprotoService = {
   name: 'atproto',
@@ -22,20 +24,33 @@ const AtprotoService = {
       return { message: 'Hello from atproto service!' };
     },
 
+    // ---------------------------------------------------------------------------------------------
+    // HTTP-facing writes. These are the ONLY write actions the API gateway exposes (see api.js), and
+    // that route group requires SemApps authentication (authorization: true). They check that the
+    // caller owns the DID's repo before delegating to the raw actions below, which stay in-process
+    // only (bridge, internal-social-api) and trust their caller.
+    // ---------------------------------------------------------------------------------------------
+    async createRecordAuthed(ctx) {
+      const { canonicalAccountId } = await this.authorizeWrite(ctx, ctx.params.did);
+      // Identity comes from the account binding, never from the request body.
+      return this.actions.createRecord({ ...ctx.params, canonicalAccountId }, { parentCtx: ctx });
+    },
+
+    async updateRecordAuthed(ctx) {
+      await this.authorizeWrite(ctx, ctx.params.did);
+      return this.actions.updateRecord(ctx.params, { parentCtx: ctx });
+    },
+
+    async deleteRecordAuthed(ctx) {
+      await this.authorizeWrite(ctx, ctx.params.did);
+      return this.actions.deleteRecord(ctx.params, { parentCtx: ctx });
+    },
+
     // TODO: This is a basic implementation - will be enhanced later
     async createRecord(ctx) {
       // Handle both direct calls and REST API calls
       let { collection, record, rkey, did, canonicalAccountId, canonicalRefId } = ctx.params;
 
-      // Debug: Log what we're receiving
-      this.logger.info('=== DEBUG: createRecord called ===');
-      this.logger.info('ctx.params:', JSON.stringify(ctx.params, null, 2));
-      this.logger.info('ctx.request:', ctx.request ? 'exists' : 'undefined');
-      if (ctx.request) {
-        this.logger.info('ctx.request.body:', JSON.stringify(ctx.request.body, null, 2));
-        this.logger.info('ctx.request.headers:', JSON.stringify(ctx.request.headers, null, 2));
-      }
-      this.logger.info('ctx.meta:', JSON.stringify(ctx.meta, null, 2));
 
       // For REST API calls, moleculer-web merges URL params with request body
       // So ctx.params contains both URL parameters and the record data
@@ -426,15 +441,6 @@ const AtprotoService = {
       // Handle both direct calls and REST API calls
       let { collection, rkey, did, record } = ctx.params;
       
-      // Debug: Log what we're receiving
-      this.logger.info('=== DEBUG: updateRecord called ===');
-      this.logger.info('ctx.params:', JSON.stringify(ctx.params, null, 2));
-      this.logger.info('ctx.request:', ctx.request ? 'exists' : 'undefined');
-      if (ctx.request) {
-        this.logger.info('ctx.request.body:', JSON.stringify(ctx.request.body, null, 2));
-        this.logger.info('ctx.request.headers:', JSON.stringify(ctx.request.headers, null, 2));
-      }
-      this.logger.info('ctx.meta:', JSON.stringify(ctx.meta, null, 2));
       
       // For REST API calls, moleculer-web merges URL params with request body
       // So ctx.params contains both URL parameters and the record data
@@ -761,6 +767,61 @@ const AtprotoService = {
         this.logger.error('Failed to list records:', error);
         throw new Error(`Failed to list records: ${error.message}`);
       }
+    }
+  },
+
+  methods: {
+    /**
+     * Decide whether the authenticated caller may write to this DID's repo.
+     *
+     * Caller identity comes from SemApps authentication (ctx.meta), exactly as for any other
+     * authenticated route:
+     *   - a user's own token:     ctx.meta.webId = the user
+     *   - an app acting for them: ctx.meta.webId = the app (azp), ctx.meta.impersonatedUser = the user
+     * The repo owner is the account bound to the DID in identitybindings. An app additionally needs
+     * the user's SAI grant of the apods:PostOutbox special right.
+     *
+     * @returns {{ canonicalAccountId: string, userWebId: string }}
+     */
+    async authorizeWrite(ctx, did) {
+      const caller = ctx.meta.webId;
+      if (!caller || caller === 'anon') {
+        throw new WebErrors.UnAuthorizedError(WebErrors.ERR_NO_TOKEN);
+      }
+
+      // identitybindings builds SPARQL by string interpolation, so never pass it an unvalidated DID.
+      if (typeof did !== 'string' || !/^did:(plc|web):[A-Za-z0-9._:%-]{1,256}$/.test(did)) {
+        throw new MoleculerError('Invalid DID', 400, 'INVALID_DID');
+      }
+
+      const binding = await ctx.call('identitybindings.getByDid', { did });
+      if (!binding) {
+        throw new MoleculerError('No repository for this DID on this server', 404, 'REPO_NOT_FOUND');
+      }
+
+      const userWebId = ctx.meta.impersonatedUser || caller;
+      if (userWebId !== binding.canonicalAccountId && userWebId !== binding.webId) {
+        throw new WebErrors.ForbiddenError('You do not own this repository');
+      }
+
+      // Token belongs to an app acting on the user's behalf: it must hold PostOutbox for this user.
+      if (ctx.meta.impersonatedUser) {
+        const account = await ctx.call('auth.account.findByWebId', { webId: userWebId });
+        const grants = await ctx.call(
+          'access-grants.getForApp',
+          { appUri: caller, podOwner: userWebId },
+          { meta: { dataset: account?.username } }
+        );
+        const allowed = (grants || []).some(g => {
+          const rights = g['apods:hasSpecialRights'];
+          return (Array.isArray(rights) ? rights : [rights]).includes('apods:PostOutbox');
+        });
+        if (!allowed) {
+          throw new WebErrors.ForbiddenError('This app has not been granted permission to post as you');
+        }
+      }
+
+      return { canonicalAccountId: binding.canonicalAccountId, userWebId };
     }
   }
 };

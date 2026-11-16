@@ -86,21 +86,18 @@ module.exports = {
         bodyParsers: { json: { limit: '1mb' } },
         aliases: {
           'GET /list': 'atproto.identity.listDids',
-          'POST /create': 'atproto.identity.createDid',
           'GET /did/:did': 'atproto.identity.getDid'
         },
         opts: { parseParams: true }
       },
       {
+        // Public reads: AT repos are public by protocol design (the sidecar reads through these).
         name: 'atproto',
         path: '/atproto',
         bodyParsers: { json: { limit: '1mb' } },
         aliases: {
           'GET /hello': 'atproto.hello',
-          'POST /record/:did/:collection/:rkey': 'atproto.createRecord',
           'GET /record/:did/:collection/:rkey': 'atproto.getRecord',
-          'PUT /record/:did/:collection/:rkey': 'atproto.updateRecord',
-          'DELETE /record/:did/:collection/:rkey': 'atproto.deleteRecord',
           'GET /record/:did/:collection': 'atproto.listRecords',
           'GET /collections/:did': 'atproto.listCollections',
           'GET /checkout/:did': 'atproto.getCheckout'
@@ -108,16 +105,19 @@ module.exports = {
         opts: { parseParams: true }
       },
       {
-        name: 'bridge',
-        path: '/bridge',
+        // Writes require SemApps authentication (see authorize() below) and are then checked against
+        // the DID's owner inside the *Authed actions. The raw atproto.createRecord/updateRecord/
+        // deleteRecord actions are in-process only and must never be aliased here.
+        name: 'atproto-write',
+        path: '/atproto',
+        authorization: true,
         bodyParsers: { json: { limit: '1mb' } },
         aliases: {
-          'POST /registerMapping': 'atproto.bridge.registerMapping',
-          'POST /getDidForActor': 'atproto.bridge.getDidForActor',
-          'POST /getActorForDid': 'atproto.bridge.getActorForDid',
-          'POST /convertActivityPubToAtproto': 'atproto.bridge.convertActivityPubToAtproto',
-          'POST /convertAtprotoToActivityPub': 'atproto.bridge.convertAtprotoToActivityPub'
-        }
+          'POST /record/:did/:collection/:rkey': 'atproto.createRecordAuthed',
+          'PUT /record/:did/:collection/:rkey': 'atproto.updateRecordAuthed',
+          'DELETE /record/:did/:collection/:rkey': 'atproto.deleteRecordAuthed'
+        },
+        opts: { parseParams: true }
       },
       {
         name: 'federation',
@@ -129,8 +129,6 @@ module.exports = {
           'GET /com.atproto.sync.getRepoStatus': 'atproto.federation.getRepoStatus',
           'GET /com.atproto.sync.getRepo': 'atproto.federation.getRepoCar',
           'GET /com.atproto.sync.getCheckout': 'atproto.federation.getRepoCar',
-          'POST /com.atproto.repo.createRecord': 'atproto.federation.createRecordWithFederation',
-          'POST /com.atproto.sync.notifyOfUpdate': 'atproto.federation.broadcastToFirehose',
           'GET /com.atproto.sync.subscribeRepos': 'atproto.federation.subscribeToFirehose'
         },
         callOptions: { timeout: 0 }
@@ -183,7 +181,7 @@ module.exports = {
       const token = req.headers.authorization?.split(' ')[1];
       if (token) {
         const payload = await ctx.call('auth.jwt.decodeToken', { token });
-        if (payload.azp) {
+        if (payload?.azp) {
           return ctx.call('solid-oidc.authorize', { route, req, res });
         }
         return ctx.call('auth.authorize', { route, req, res });
