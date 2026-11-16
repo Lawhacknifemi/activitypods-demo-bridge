@@ -77,6 +77,7 @@
 const crypto = require('crypto');
 const { Errors: WebErrors } = require('moleculer-web');
 const { MoleculerError } = require('moleculer').Errors;
+const userSessionToken = require('../helpers/user-session-token');
 
 const AS_CONTEXT = 'https://www.w3.org/ns/activitystreams';
 const DEFAULT_PAGE_SIZE = 20;
@@ -140,7 +141,7 @@ module.exports = {
           if (this.safeTokenEquals(bearerToken, token)) {
             ctx.meta.isMasterCall = true;
           } else {
-            const actorUri = this.verifyUserToken(token, bearerToken);
+            const actorUri = this.verifyUserToken(token);
             if (!actorUri) {
               throw new WebErrors.UnAuthorizedError(
                 WebErrors.ERR_INVALID_TOKEN,
@@ -666,7 +667,7 @@ module.exports = {
           return { ok: false, reason: 'invalid_credentials' };
         }
 
-        const token = this.generateUserToken(canonicalAccountId, this.settings.auth.bearerToken);
+        const token = this.generateUserToken(canonicalAccountId);
 
         ctx.meta.$statusCode = 200;
         return { ok: true, scope: 'full', token };
@@ -680,50 +681,16 @@ module.exports = {
     // Auth helpers
     // -------------------------------------------------------------------------
 
-    generateUserToken(actorUri, secretKey) {
-      const exp = Date.now() + 24 * 60 * 60 * 1000;
-      const payload = JSON.stringify({ actorUri, exp });
-      const base64Payload = Buffer.from(payload).toString('base64url');
-      const signature = crypto
-        .createHmac('sha256', secretKey)
-        .update(base64Payload)
-        .digest('base64url');
-      return `${base64Payload}.${signature}`;
+    // Session tokens are signed with USER_TOKEN_SECRET (ActivityPods-only), NOT the
+    // master bearer the sidecar also holds — see helpers/user-session-token.js.
+    generateUserToken(actorUri) {
+      const secret = userSessionToken.getUserTokenSecret(this.settings.auth.bearerToken);
+      return userSessionToken.generateUserToken(actorUri, secret);
     },
 
-    verifyUserToken(token, secretKey) {
-      try {
-        const parts = token.split('.');
-        if (parts.length !== 2) return null;
-        const [base64Payload, signature] = parts;
-        
-        const expectedSignature = crypto
-          .createHmac('sha256', secretKey)
-          .update(base64Payload)
-          .digest('base64url');
-        
-        const sigBuffer = Buffer.from(signature, 'utf8');
-        const expBuffer = Buffer.from(expectedSignature, 'utf8');
-        
-        if (sigBuffer.length !== expBuffer.length || !crypto.timingSafeEqual(sigBuffer, expBuffer)) {
-          return null;
-        }
-        
-        const payloadStr = Buffer.from(base64Payload, 'base64url').toString('utf8');
-        const payload = JSON.parse(payloadStr);
-        
-        if (!payload.actorUri || typeof payload.exp !== 'number') {
-          return null;
-        }
-        
-        if (payload.exp < Date.now()) {
-          return null;
-        }
-        
-        return payload.actorUri;
-      } catch (err) {
-        return null;
-      }
+    verifyUserToken(token) {
+      const secret = userSessionToken.getUserTokenSecret(this.settings.auth.bearerToken);
+      return userSessionToken.verifyUserToken(token, secret)?.actorUri || null;
     },
 
     parseBearerToken(authHeader) {
