@@ -1,4 +1,12 @@
 const fetch = require('node-fetch');
+const urlJoin = require('url-join');
+const CONFIG = require('./config');
+const { HOSTED_APPS_PATH } = require('../helpers/hosted-apps');
+
+// Self-registered clients (see helpers/hosted-apps.js) exist only in Redis. Their client_id is a URL
+// on this very server, so a lookup miss must NOT fall through to "fetch it as a Solid client ID
+// document": that would call back into our own hosted-apps route and loop.
+const isOwnHostedAppId = id => id.startsWith(urlJoin(CONFIG.BASE_URL, HOSTED_APPS_PATH) + '/');
 const isEmpty = require('lodash/isEmpty.js');
 
 const grantable = new Set([
@@ -72,7 +80,7 @@ class RedisAdapter {
       : await this.client.get(this.key(id));
 
     if (isEmpty(data)) {
-      if (this.name === 'Client' && id.startsWith('http')) {
+      if (this.name === 'Client' && id.startsWith('http') && !isOwnHostedAppId(id)) {
         if (!/^https:|^http:\/\/localhost(?::\d+)?(?:\/|$)/u.test(id)) {
           throw new Error(`SSL is required for client_id authentication unless working locally.`);
         }

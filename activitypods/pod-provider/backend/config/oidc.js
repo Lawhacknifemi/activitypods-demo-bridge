@@ -1,10 +1,33 @@
+const crypto = require('crypto');
 const urlJoin = require('url-join');
+const { buildAppUri, validateRightsMetadata } = require('../helpers/hosted-apps');
+
+// Clients allowed to skip the consent screen (first-party apps), as a comma-separated list of
+// exact client_ids in OIDC_TRUSTED_CLIENT_IDS. Anything else is NOT auto-approved.
+// When the variable is unset we keep the legacy behaviour (approve everyone) and warn once, so
+// existing deployments keep working until they opt in.
+let warnedLegacyConsent = false;
+const getTrustedClientIds = () =>
+  (process.env.OIDC_TRUSTED_CLIENT_IDS || '')
+    .split(',')
+    .map(id => id.trim())
+    .filter(Boolean);
 
 // Inspired from https://github.com/CommunitySolidServer/CommunitySolidServer/blob/15a929a87e4ce00c0ed266e296405c8e4a22d4a7/config/identity/handler/base/provider-factory.json#L30
-module.exports = (settings, privateJwk) => ({
+module.exports = (settings, privateJwk, errors) => ({
   claims: {
     openid: ['azp'],
     webid: ['webid']
+  },
+  // Special rights a self-registering app asks for (see helpers/hosted-apps.js for the allowed set).
+  extraClientMetadata: {
+    properties: ['requested_rights', 'optional_rights'],
+    validator(_ctx, key, value) {
+      const message = validateRightsMetadata(key, value);
+      if (message) {
+        throw errors?.InvalidClientMetadata ? new errors.InvalidClientMetadata(message) : new Error(message);
+      }
+    }
   },
   extraParams: [
     'is_signup' // Used to recognize signup requests
@@ -39,7 +62,13 @@ module.exports = (settings, privateJwk) => ({
     devInteractions: { enabled: false },
     dPoP: { enabled: true },
     introspection: { enabled: true },
-    registration: { enabled: true },
+    // Dynamic client registration (RFC 7591) lets any client register itself with no website.
+    // The generated client_id is the URI of a provider-hosted SAI Application document (see
+    // helpers/hosted-apps.js), so it is also the identity SAI grants and WebACL rights are keyed on.
+    registration: {
+      enabled: true,
+      idFactory: () => buildAppUri(settings.baseUrl, crypto.randomBytes(18).toString('base64url'))
+    },
     // The /.oidc/auth/session/end endpoint is being called when you disconnect from the Pod provider
     // It has the effect of destroying the session and grants of the logged user
     // The code below automatically accept the global logout, to avoid showing an additional form to the user
@@ -117,6 +146,22 @@ module.exports = (settings, privateJwk) => ({
   },
   // Inspired from https://github.com/panva/node-oidc-provider/blob/main/recipes/skip_consent.md
   async loadExistingGrant(ctx) {
+    const trusted = getTrustedClientIds();
+    const clientId = ctx.oidc.client.clientId;
+    if (trusted.length === 0) {
+      if (!warnedLegacyConsent) {
+        warnedLegacyConsent = true;
+        console.warn(
+          '[oidc] OIDC_TRUSTED_CLIENT_IDS is not set: every client is auto-approved without a consent screen. ' +
+            'Set it to the first-party client_id(s) so third-party apps are not silently granted access.'
+        );
+      }
+    } else if (!trusted.includes(clientId)) {
+      // Third-party client: do not auto-approve. This falls through to a consent interaction,
+      // which has no UI yet (auth design phase 1), so it fails closed rather than granting silently.
+      console.warn(`[oidc] Refusing to auto-approve untrusted client ${clientId} (no consent UI yet)`);
+      return undefined;
+    }
     const grant = new ctx.oidc.provider.Grant({
       clientId: ctx.oidc.client.clientId,
       accountId: ctx.oidc.session.accountId

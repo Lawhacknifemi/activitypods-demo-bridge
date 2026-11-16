@@ -18,19 +18,26 @@ module.exports = {
   dependencies: ['jwk', 'api'],
   async started() {
     // Dynamically import Provider since it's an ESM module
-    const { default: Provider } = await import('oidc-provider');
+    const { default: Provider, errors } = await import('oidc-provider');
 
     const { privateJwk } = await this.broker.call('jwk.get');
 
-    const config = baseConfig(this.settings, privateJwk);
+    const config = baseConfig(this.settings, privateJwk, errors);
 
     const redisClient = new Redis(this.settings.redisUrl, { keyPrefix: 'oidc:' });
     config.adapter = name => new RedisAdapter(name, redisClient);
 
     // See https://github.com/panva/node-oidc-provider/blob/main/recipes/client_based_origins.md
+    // Only the origins of a client's own registered redirect URIs may call the provider from a
+    // browser. Native apps (custom-scheme redirects) never make cross-origin browser requests.
     config.clientBasedCORS = (ctx, origin, client) => {
-      // TODO validate CORS based on client
-      return true;
+      return (client.redirectUris || []).some(uri => {
+        try {
+          return new URL(uri).origin === origin;
+        } catch {
+          return false;
+        }
+      });
     };
 
     this.oidc = new Provider(this.settings.baseUrl, config);
@@ -116,6 +123,18 @@ module.exports = {
       }
       ctx.meta.webId = 'anon';
       return Promise.reject(new E.UnAuthorizedError(E.ERR_NO_TOKEN));
+    },
+    /**
+     * Return the stored metadata of a registered OIDC client, or null. Used by hosted-apps to
+     * render the SAI Application document of a self-registered client.
+     */
+    getClientMetadata: {
+      visibility: 'public',
+      params: { clientId: { type: 'string' } },
+      async handler(ctx) {
+        const client = await this.oidc.Client.find(ctx.params.clientId);
+        return client ? client.metadata() : null;
+      }
     },
     async proxyConfig() {
       const res = await fetch(`${this.settings.baseUrl}.oidc/auth/.well-known/openid-configuration`);
