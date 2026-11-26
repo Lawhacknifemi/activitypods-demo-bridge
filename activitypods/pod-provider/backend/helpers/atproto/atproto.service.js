@@ -42,8 +42,8 @@ const AtprotoService = {
     },
 
     async deleteRecordAuthed(ctx) {
-      await this.authorizeWrite(ctx, ctx.params.did);
-      return this.actions.deleteRecord(ctx.params, { parentCtx: ctx });
+      const { canonicalAccountId } = await this.authorizeWrite(ctx, ctx.params.did);
+      return this.actions.deleteRecord({ ...ctx.params, canonicalAccountId }, { parentCtx: ctx });
     },
 
     // TODO: This is a basic implementation - will be enhanced later
@@ -94,45 +94,15 @@ const AtprotoService = {
       const recordCid = await hashToCid(recordBytes);
       this.logger.info('Record CID:', recordCid.toString());
       
-      // Get or create repository for this DID
-      let repo = this.settings.repositories.get(did);
-      if (!repo) {
-        // Create dataset first if it doesn't exist
-        try {
-          await ctx.call('triplestore.dataset.create', { dataset: did });
-          this.logger.info('Created dataset for DID:', did);
-        } catch (error) {
-          this.logger.warn(`Dataset creation failed for ${did}:`, error.message);
-          // Continue anyway - the dataset might already exist
-        }
-        
-        // Create new repository with proper context binding
-        const storageCall = (action, params) => ctx.call(`triplestore.${action}`, params);
-        // Bound signing.signAtprotoCommit caller — in-process action calls
-        // don't go through moleculer-web, so $headers isn't populated by an
-        // actual HTTP request; supply the shared-secret header manually,
-        // matching how fedify-sidecar's SigningClient authenticates the same
-        // endpoint over HTTP.
-        const signCall = canonicalAccountId
-          ? params =>
-              ctx.call('signing.signAtprotoCommit', params, {
-                meta: { $headers: { authorization: `Bearer ${process.env.ACTIVITYPODS_TOKEN || ''}` } }
-              })
-          : null;
-        repo = await Repo.initialize(did, storageCall, signCall, null, canonicalAccountId);
-        this.settings.repositories.set(did, repo);
-        this.logger.info('Created new repository for DID:', did);
-      }
+      const repo = await this.loadRepo(ctx, did, canonicalAccountId);
       
       // Add record to repository's MST (tree.add returns a new immutable MST)
-      repo.tree = await repo.tree.add(`${collection}/${recordKey}`, recordCid.toString());
+      const previousTree = repo.tree;
+      repo.tree = await previousTree.add(`${collection}/${recordKey}`, recordCid.toString());
 
-      // Store the MST root node block BEFORE createCommit so the commit references the correct root
-      const mstRootCid = await repo.tree.getPointer();
-      const mstEntries = await repo.tree.getEntries();
-      const mstNodeData = await repo.tree.serializeNodeData(mstEntries);
-      const mstNodeBytes = await dagCbor.encode(mstNodeData);
-      await repo.storeBlock(mstRootCid.toString(), mstNodeBytes);
+      // Store every MST node this write created/changed BEFORE createCommit, so the commit's root and
+      // everything beneath it are present for CAR export (not just the root node).
+      await repo.storeTreeDiff(previousTree);
 
       // Create commit for this record
       const commitResult = await repo.createCommit(collection, recordKey, recordCid.toString());
@@ -361,6 +331,9 @@ const AtprotoService = {
       if (!collection || !rkey || !did) {
         throw new Error('Missing required parameters: collection, rkey, did');
       }
+      // Public route, and these are interpolated into SPARQL below: validate instead of trusting them.
+      this.assertValidDid(did);
+      this.assertValidRecordPath(collection, rkey);
 
       try {
         // Read from Fuseki directly rather than requiring the record's
@@ -400,7 +373,7 @@ const AtprotoService = {
 
         const bindings = Array.isArray(result) ? result : (result.results?.bindings || []);
         if (bindings.length === 0) {
-          throw new Error(`Record not found: ${recordKey}`);
+          throw new MoleculerError(`Record not found: ${recordKey}`, 404, 'RECORD_NOT_FOUND');
         }
 
         const record = bindings[0];
@@ -431,6 +404,8 @@ const AtprotoService = {
         };
 
       } catch (error) {
+        // Expected outcomes (404 not found, 400 invalid input) keep their status code.
+        if (error instanceof MoleculerError) throw error;
         this.logger.error('Failed to get record:', error);
         throw new Error(`Failed to get record: ${error.message}`);
       }
@@ -550,93 +525,93 @@ const AtprotoService = {
     },
 
     // Enhanced deleteRecord with tombstone handling
+    /**
+     * Delete a record: remove its key from the Merkle tree and publish a commit with a `delete` op.
+     *
+     * ATProto has no tombstone records. Deleting means the new tree no longer contains the key, and
+     * the commit signs the new root. (The previous implementation committed a made-up "tombstone"
+     * record, never touched the tree, and crashed reading `.cid` off the tree's string value.)
+     */
     async deleteRecord(ctx) {
-      // Handle both direct calls and REST API calls
-      let { collection, rkey, did } = ctx.params;
-      
-      // URL parameters are already in ctx.params from moleculer-web
-      did = ctx.params.did || did;
-      collection = ctx.params.collection || collection;
-      rkey = ctx.params.rkey || rkey;
+      let { collection, rkey, did, canonicalAccountId } = ctx.params;
 
-      this.logger.info('Deleting atproto record:', { collection, rkey, did });
-
-      // Validation
       if (!collection || !rkey || !did) {
         throw new Error('Missing required parameters: collection, rkey, did');
       }
+      // These are interpolated into SPARQL/IRIs below, so validate rather than escape.
+      this.assertValidDid(did);
+      this.assertValidRecordPath(collection, rkey);
 
+      // In-process callers are trusted, but the signing identity must still be the DID's own account.
+      if (!canonicalAccountId) {
+        const binding = await ctx.call('identitybindings.getByDid', { did });
+        canonicalAccountId = binding?.canonicalAccountId;
+      }
+
+      const path = `${collection}/${rkey}`;
+      const repo = await this.loadRepo(ctx, did, canonicalAccountId);
+
+      // tree.get() returns the record's CID (a string), or null.
+      const recordCid = await repo.tree.get(path);
+      if (!recordCid) {
+        throw new MoleculerError(`Record not found: ${path}`, 404, 'RECORD_NOT_FOUND');
+      }
+
+      const previousTree = repo.tree;
+      let commitResult;
       try {
-        // Get repository for this DID
-        let repo = this.settings.repositories.get(did);
-        if (!repo) {
-          throw new Error(`Repository not found for DID: ${did}`);
-        }
-
-        // Check if record exists
-        const recordKey = `${collection}/${rkey}`;
-        const existingEntry = await repo.tree.get(recordKey);
-        if (!existingEntry) {
-          throw new Error(`Record not found: ${recordKey}`);
-        }
-
-        // Create tombstone record (atproto deletion marker)
-        const tombstoneRecord = {
-          $type: 'com.atproto.repo.strongRef',
-          uri: `at://${did}/${recordKey}`,
-          cid: existingEntry.cid
-        };
-
-        // Generate CID for tombstone
-        const { dagCbor, hashToCid } = require('../../helpers/atproto/atproto-utils');
-        const tombstoneBytes = await dagCbor.encode(tombstoneRecord);
-        const tombstoneCid = await hashToCid(tombstoneBytes);
-        this.logger.info('Tombstone CID:', tombstoneCid.toString());
-
-        // Create commit for deletion
-        const commitResult = await repo.createCommit(collection, rkey, tombstoneCid.toString());
-        this.logger.info('Delete commit created:', commitResult.commitCid);
-
-        // Create tombstone RDF record
-        const tombstoneRdfRecord = {
-          '@context': {
-            '@vocab': 'https://atproto.com/ns#'
-          },
-          '@id': `${this.settings.baseUri || 'https://example.com'}/atproto/${did}/${collection}/${rkey}`,
-          '@type': ['Tombstone'],
-          'hasCollection': collection,
-          'hasRkey': rkey,
-          'hasCid': tombstoneCid.toString(),
-          'hasCommitCid': commitResult.commitCid,
-          'hasCommitSeq': commitResult.commitSeq,
-          'hasDeletedAt': new Date().toISOString(),
-          'hasOriginalCid': existingEntry.cid,
-          'did': did
-        };
-
-        // Update triplestore with tombstone
-        await ctx.call('triplestore.update', {
-          resource: tombstoneRdfRecord,
-          contentType: 'application/json',
-          dataset: did,
-          webId: 'system'
-        });
-
-        this.logger.info('Record deleted with tombstone successfully');
-
-        return {
-          uri: `at://${did}/${collection}/${rkey}`,
-          cid: tombstoneCid.toString(),
-          commitCid: commitResult.commitCid,
-          commitSeq: commitResult.commitSeq,
-          success: true,
-          message: 'Record deleted with proper tombstone and commit'
-        };
-
+        repo.tree = await previousTree.delete(path);
+        await repo.storeTreeDiff(previousTree);
+        commitResult = await repo.createCommit(collection, rkey, null, new Set(), { action: 'delete' });
       } catch (error) {
+        // The in-memory tree must never run ahead of what was actually committed.
+        repo.tree = previousTree;
         this.logger.error('Failed to delete record:', error);
         throw new Error(`Failed to delete record: ${error.message}`);
       }
+      this.logger.info('Delete commit created:', commitResult.commitCid);
+
+      // Remove what the read routes see (record + reference) and the record's content block — unless
+      // another record in the new tree has identical content and therefore the same CID.
+      let stillReferenced = false;
+      await repo.tree.walkLeaves((_k, v) => { if (v === recordCid) stillReferenced = true; });
+      const update = query => ctx.call('triplestore.update', { query, dataset: did, webId: 'system' });
+      await update(`
+        PREFIX atproto: <https://atproto.com/ns#>
+        DELETE { ?s ?p ?o }
+        WHERE { ?s a atproto:Record ; atproto:hasCollection "${collection}" ; atproto:hasRkey "${rkey}" ; ?p ?o . }`);
+      await update(`DELETE WHERE { <${did}/records/${path}> ?p ?o }`);
+      if (!stillReferenced) {
+        await update(`DELETE WHERE { <https://atproto.com/blocks/${encodeURIComponent(did)}/${recordCid}> ?p ?o }`);
+      }
+
+      // Publish to RedPanda -> sidecar firehose, same path as createRecord. Best effort.
+      try {
+        const carBytes = await repo.getCheckout(commitResult.commitCid);
+        await ctx.call('atproto.redpanda.publishCommit', {
+          did,
+          canonicalAccountId,
+          repoVersion: 3,
+          rev: commitResult.rev,
+          commitCid: commitResult.commitCid,
+          prevCommitCid: commitResult.prevCommitCid || null,
+          prevDataCid: commitResult.prevDataCid || null,
+          ops: [{ action: 'delete', collection, rkey, uri: `at://${did}/${path}` }],
+          carSliceBase64: carBytes.toString('base64'),
+          emittedAt: new Date().toISOString()
+        });
+      } catch (error) {
+        this.logger.warn('Failed to publish delete commit to RedPanda:', error.message);
+      }
+
+      return {
+        uri: `at://${did}/${path}`,
+        deletedCid: recordCid,
+        commitCid: commitResult.commitCid,
+        commitSeq: commitResult.commitSeq,
+        success: true,
+        message: 'Record deleted: removed from the repository tree and committed'
+      };
     },
 
     // Enhanced listRecords with pagination
@@ -656,13 +631,20 @@ const AtprotoService = {
       }
 
       try {
-        // Use a working SPARQL query approach
+        // Public route: validate before interpolating into SPARQL.
+        this.assertValidDid(did);
+        if (typeof collection !== 'string' || !/^[A-Za-z][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+$/.test(collection)) {
+          throw new MoleculerError('Invalid collection', 400, 'INVALID_COLLECTION');
+        }
+
+        // The cap applies to RECORDS (subjects). It used to be `LIMIT 100` on the outer ?s ?p ?o rows,
+        // and since each record is ~10 triples that silently truncated every listing to ~10 records.
         const query = `
           PREFIX atproto: <https://atproto.com/ns#>
-          SELECT ?s ?p ?o WHERE { 
-            ?s a atproto:Record .
-            ?s ?p ?o 
-          } LIMIT 100
+          SELECT ?s ?p ?o WHERE {
+            { SELECT ?s WHERE { ?s a atproto:Record ; atproto:hasCollection "${collection}" } LIMIT 5000 }
+            ?s ?p ?o
+          }
         `;
 
         let result;
@@ -764,6 +746,7 @@ const AtprotoService = {
         };
 
       } catch (error) {
+        if (error instanceof MoleculerError) throw error;
         this.logger.error('Failed to list records:', error);
         throw new Error(`Failed to list records: ${error.message}`);
       }
@@ -771,6 +754,58 @@ const AtprotoService = {
   },
 
   methods: {
+    assertValidDid(did) {
+      if (typeof did !== 'string' || !/^did:(plc|web):[A-Za-z0-9._:%-]{1,256}$/.test(did)) {
+        throw new MoleculerError('Invalid DID', 400, 'INVALID_DID');
+      }
+    },
+
+    assertValidRecordPath(collection, rkey) {
+      // NSID for the collection; record-key syntax per the atproto spec ('.' and '..' are not allowed).
+      const okCollection = typeof collection === 'string' && /^[A-Za-z][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+$/.test(collection);
+      const okRkey = typeof rkey === 'string' && /^[A-Za-z0-9._:~-]{1,512}$/.test(rkey) && rkey !== '.' && rkey !== '..';
+      if (!okCollection || !okRkey) {
+        throw new MoleculerError('Invalid collection or record key', 400, 'INVALID_RECORD_PATH');
+      }
+    },
+
+    /**
+     * Get the in-memory repository for a DID, creating it (and reloading its Merkle tree from stored
+     * blocks) if this process has not seen it yet, e.g. after a restart. The signing identity is
+     * (re)applied every time so a repository first created without one cannot keep committing unsigned.
+     */
+    async loadRepo(ctx, did, canonicalAccountId) {
+      // Bound signing.signAtprotoCommit caller — in-process action calls don't go through moleculer-web,
+      // so $headers isn't populated by an actual HTTP request; supply the shared-secret header manually,
+      // matching how fedify-sidecar's SigningClient authenticates the same endpoint over HTTP.
+      const signCall = canonicalAccountId
+        ? params =>
+            ctx.call('signing.signAtprotoCommit', params, {
+              meta: { $headers: { authorization: `Bearer ${process.env.ACTIVITYPODS_TOKEN || ''}` } }
+            })
+        : null;
+
+      let repo = this.settings.repositories.get(did);
+      if (!repo) {
+        try {
+          await ctx.call('triplestore.dataset.create', { dataset: did });
+          this.logger.info('Created dataset for DID:', did);
+        } catch (error) {
+          // Continue anyway - the dataset might already exist
+          this.logger.warn(`Dataset creation failed for ${did}:`, error.message);
+        }
+
+        const storageCall = (action, params) => ctx.call(`triplestore.${action}`, params);
+        repo = await Repo.initialize(did, storageCall, signCall, null, canonicalAccountId);
+        this.settings.repositories.set(did, repo);
+        this.logger.info('Created new repository for DID:', did);
+      } else if (canonicalAccountId && !repo.canonicalAccountId) {
+        repo.signCall = signCall;
+        repo.canonicalAccountId = canonicalAccountId;
+      }
+      return repo;
+    },
+
     /**
      * Decide whether the authenticated caller may write to this DID's repo.
      *
@@ -790,9 +825,7 @@ const AtprotoService = {
       }
 
       // identitybindings builds SPARQL by string interpolation, so never pass it an unvalidated DID.
-      if (typeof did !== 'string' || !/^did:(plc|web):[A-Za-z0-9._:%-]{1,256}$/.test(did)) {
-        throw new MoleculerError('Invalid DID', 400, 'INVALID_DID');
-      }
+      this.assertValidDid(did);
 
       const binding = await ctx.call('identitybindings.getByDid', { did });
       if (!binding) {

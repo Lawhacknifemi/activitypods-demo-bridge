@@ -240,15 +240,29 @@ class MST {
 
   async _addToLayer(newLeaf) {
     const entries = await this.getEntries();
+    const layer   = await this.getLayer();
     const idx     = this._findGtOrEqualLeafIndex(entries, newLeaf.key);
 
     if (idx < entries.length && entries[idx].isLeaf() && entries[idx].key === newLeaf.key) {
       throw new Error(`MST: key already exists: ${newLeaf.key}`);
     }
 
-    const newEntries = [...entries];
-    newEntries.splice(idx, 0, newLeaf);
-    return new MST(this.storage, newEntries, this.layer);
+    const prev = entries[idx - 1];
+    if (!prev || prev.isLeaf()) {
+      // Far left, or preceded by a leaf: the new leaf simply goes here.
+      const newEntries = [...entries];
+      newEntries.splice(idx, 0, newLeaf);
+      return new MST(this.storage, newEntries, layer);
+    }
+
+    // Preceded by a subtree whose key range straddles the new key: split it around the key and put
+    // the leaf between the halves (reference: replaceWithSplit).
+    const [subLeft, subRight] = await prev.tree._splitAround(newLeaf.key);
+    const replacement = [];
+    if (subLeft)  replacement.push(new NodeEntry('tree', '', null, subLeft));
+    replacement.push(newLeaf);
+    if (subRight) replacement.push(new NodeEntry('tree', '', null, subRight));
+    return new MST(this.storage, [...entries.slice(0, idx - 1), ...replacement, ...entries.slice(idx)], layer);
   }
 
   async _addToLowerLayer(key, val, keyZeros) {
@@ -271,10 +285,18 @@ class MST {
   }
 
   async _addToHigherLayer(key, val, keyZeros) {
-    const [left, right] = await this._splitAround(key);
-    const newLeaf       = new NodeEntry('leaf', key, val);
-    const newEntries    = [];
+    let [left, right] = await this._splitAround(key);
+    const newLeaf     = new NodeEntry('leaf', key, val);
 
+    // The first extra layer is the new root itself; every further layer between the old root and the
+    // new key's layer needs a node of its own wrapping each side (reference: createParent).
+    const extraLayers = keyZeros - (await this.getLayer());
+    for (let i = 1; i < extraLayers; i++) {
+      if (left)  left  = new MST(this.storage, [new NodeEntry('tree', '', null, left)],  (await left.getLayer())  + 1);
+      if (right) right = new MST(this.storage, [new NodeEntry('tree', '', null, right)], (await right.getLayer()) + 1);
+    }
+
+    const newEntries = [];
     if (left)  newEntries.push(new NodeEntry('tree', '', null, left));
     newEntries.push(newLeaf);
     if (right) newEntries.push(new NodeEntry('tree', '', null, right));
@@ -289,12 +311,104 @@ class MST {
     return entries.length;
   }
 
+  // Split this node into the keys < `key` and the keys >= `key`. If a subtree straddles `key` it is
+  // split too (recursively) — slicing entries alone leaves keys on the wrong side of the split.
   async _splitAround(key) {
+    const entries  = await this.getEntries();
+    const layer    = await this.getLayer();
+    const idx      = this._findGtOrEqualLeafIndex(entries, key);
+    let leftData   = entries.slice(0, idx);
+    let rightData  = entries.slice(idx);
+
+    const lastInLeft = leftData[leftData.length - 1];
+    if (lastInLeft && lastInLeft.isTree()) {
+      leftData = leftData.slice(0, -1);
+      const [subLeft, subRight] = await lastInLeft.tree._splitAround(key);
+      if (subLeft)  leftData  = [...leftData, new NodeEntry('tree', '', null, subLeft)];
+      if (subRight) rightData = [new NodeEntry('tree', '', null, subRight), ...rightData];
+    }
+
+    const left  = leftData.length  > 0 ? new MST(this.storage, leftData,  layer) : null;
+    const right = rightData.length > 0 ? new MST(this.storage, rightData, layer) : null;
+    return [left, right];
+  }
+
+  // ── Deletion ───────────────────────────────────────────────────────────────
+  //
+  // Ported from the reference atproto MST (@atproto/repo). The result must be *canonical*: exactly the
+  // tree you would get by inserting the remaining keys into an empty tree, because the root CID is
+  // what every commit signs. That is why removing a leaf between two subtrees merges them, an emptied
+  // subtree is dropped, and a root left with a single child tree is collapsed (trimTop).
+
+  async delete(key) {
+    ensureValidMstKey(key);
+    const altered = await this._deleteRecurse(key);
+    return altered._trimTop();
+  }
+
+  async _newTree(entries) {
+    return new MST(this.storage, entries, await this.getLayer());
+  }
+
+  async _deleteRecurse(key) {
     const entries = await this.getEntries();
     const idx     = this._findGtOrEqualLeafIndex(entries, key);
-    const left    = idx > 0          ? new MST(this.storage, entries.slice(0, idx), this.layer) : null;
-    const right   = idx < entries.length ? new MST(this.storage, entries.slice(idx),    this.layer) : null;
-    return [left, right];
+    const found   = entries[idx];
+
+    // The key is a leaf at this level: remove it.
+    if (found && found.isLeaf() && found.key === key) {
+      const prev = entries[idx - 1];
+      const next = entries[idx + 1];
+      if (prev && prev.isTree() && next && next.isTree()) {
+        // The two subtrees that flanked the leaf are now adjacent: they must become one.
+        const merged = await prev.tree._appendMerge(next.tree);
+        return this._newTree([
+          ...entries.slice(0, idx - 1),
+          new NodeEntry('tree', '', null, merged),
+          ...entries.slice(idx + 2)
+        ]);
+      }
+      return this._newTree([...entries.slice(0, idx), ...entries.slice(idx + 1)]);
+    }
+
+    // Otherwise it can only be inside the subtree just before idx.
+    const prev = entries[idx - 1];
+    if (prev && prev.isTree()) {
+      const sub        = await prev.tree._deleteRecurse(key);
+      const subEntries = await sub.getEntries();
+      if (subEntries.length === 0) {
+        return this._newTree([...entries.slice(0, idx - 1), ...entries.slice(idx)]);
+      }
+      return this._newTree([
+        ...entries.slice(0, idx - 1),
+        new NodeEntry('tree', '', null, sub),
+        ...entries.slice(idx)
+      ]);
+    }
+
+    throw new Error(`MST: no record with key: ${key}`);
+  }
+
+  // Concatenate two same-layer nodes (every key in `other` is greater than every key in `this`).
+  async _appendMerge(other) {
+    const a = await this.getEntries();
+    const b = await other.getEntries();
+    const lastA  = a[a.length - 1];
+    const firstB = b[0];
+    if (lastA && firstB && lastA.isTree() && firstB.isTree()) {
+      const merged = await lastA.tree._appendMerge(firstB.tree);
+      return this._newTree([...a.slice(0, -1), new NodeEntry('tree', '', null, merged), ...b.slice(1)]);
+    }
+    return this._newTree([...a, ...b]);
+  }
+
+  // A root whose only entry is a subtree is that subtree.
+  async _trimTop() {
+    const entries = await this.getEntries();
+    // An emptied tree must forget its old height, or the next insert lands under empty layers.
+    if (entries.length === 0) return MST.create(this.storage);
+    if (entries.length === 1 && entries[0].isTree()) return entries[0].tree._trimTop();
+    return this;
   }
 
   // ── Walk / Query ───────────────────────────────────────────────────────────

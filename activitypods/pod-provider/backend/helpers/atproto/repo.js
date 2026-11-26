@@ -198,8 +198,10 @@ class Repo extends EventEmitter {
      * @param {Set} referencedBlobs - Set of referenced blob CIDs
      * @returns {Object} Commit result with firehose message
      */
-    async createCommit(collection, rkey, valueCid, referencedBlobs = new Set()) {
-        this.logger.info('Creating commit for record:', rkey);
+    async createCommit(collection, rkey, valueCid, referencedBlobs = new Set(), options = {}) {
+        // 'delete' commits the tree with the key removed; there is no record value (valueCid is null).
+        const action = options.action || 'create';
+        this.logger.info(`Creating ${action} commit for record:`, rkey);
         
         const latestCommit = await this.getLatestCommit();
         const prevCommitSeq = latestCommit ? latestCommit.seq : -1;
@@ -238,15 +240,17 @@ class Repo extends EventEmitter {
         // Store commit block
         await this.storeBlock(commitCid.toString(), commitBytes);
 
-        // Store record reference
-        await this.storeRecord(recordKey, valueCid.toString(), commitCid.toString());
+        // Store record reference (a delete has none: the record is gone)
+        if (action !== 'delete') {
+            await this.storeRecord(recordKey, valueCid.toString(), commitCid.toString());
+        }
 
         // Update commit sequence
         this.commitSeq = prevCommitSeq + 1;
 
         // Create firehose message
         const firehoseMsg = await this.createFirehoseMessage(
-            collection, rkey, valueCid, commitCid, this.commitSeq, newCommitRev, referencedBlobs
+            collection, rkey, valueCid, commitCid, this.commitSeq, newCommitRev, referencedBlobs, action
         );
 
         this.logger.info('Commit created successfully:', commitCid.toString());
@@ -254,7 +258,7 @@ class Repo extends EventEmitter {
         return {
             firehoseMsg,
             uri,
-            cid: valueCid,
+            cid: valueCid || null,
             commitCid: commitCid.toString(),
             commitSeq: this.commitSeq,
             rev: newCommitRev,
@@ -419,6 +423,25 @@ class Repo extends EventEmitter {
     }
 
     /**
+     * Store the MST nodes that exist now but did not exist in `previousTree`.
+     *
+     * A write can change nodes at several levels (every node on the path to the key, plus any that were
+     * split or merged), and a CAR export needs all of them. Storing only the root left the repo's CAR
+     * incomplete once the tree had more than one level.
+     */
+    async storeTreeDiff(previousTree) {
+        const { dagCbor } = require('./atproto-utils');
+        const known = new Set();
+        if (previousTree) {
+            for (const [ptr] of await previousTree.collectAllNodes()) known.add(ptr.toString());
+        }
+        for (const [ptr, nodeData] of await this.tree.collectAllNodes()) {
+            if (known.has(ptr.toString())) continue;
+            await this.storeBlock(ptr.toString(), await dagCbor.encode(nodeData));
+        }
+    }
+
+    /**
      * Store a record reference in RDF
      * @param {string} recordKey - Record key
      * @param {string} recordCid - Record CID
@@ -467,10 +490,10 @@ class Repo extends EventEmitter {
      * @param {Set} referencedBlobs - Referenced blobs
      * @returns {Buffer} Firehose message
      */
-    async createFirehoseMessage(collection, rkey, valueCid, commitCid, seq, rev, referencedBlobs) {
+    async createFirehoseMessage(collection, rkey, valueCid, commitCid, seq, rev, referencedBlobs, action = 'create') {
         const { dagCbor } = require('./atproto-utils');
         
-        const ops = [{ action: 'create', cid: valueCid, path: `${collection}/${rkey}` }];
+        const ops = [{ action, cid: action === 'delete' ? null : valueCid, path: `${collection}/${rkey}` }];
         const header = { t: '#commit', op: 1 };
         
         const body = {
