@@ -63,10 +63,11 @@
  *        → AP actor document (profile)
  *
  *   GET  /inbox?actorUri={uri}&page={n}&pageSize={n}
- *        → { items: object[], totalItems: number, nextPage: number|null }
+ *        → { items: object[], totalItems: number, nextPage: number|null }   (newest first)
  *
- *   GET  /outbox?actorUri={uri}&page={n}&pageSize={n}
- *        → { items: object[], totalItems: number, nextPage: number|null }
+ *   GET  /outbox?actorUri={uri}&page={n}&pageSize={n}[&type={ActivityType}][&object={uri}]
+ *        → { items: object[], totalItems: number, nextPage: number|null }   (newest first)
+ *        type / object list only matching activities, e.g. the actor's Announce of one post.
  *
  *   PUT  /profile
  *        Body: { actorUri: string; displayName?: string; summary?: string }
@@ -87,6 +88,7 @@ const { MoleculerError } = require('moleculer').Errors;
 const userSessionToken = require('../helpers/user-session-token');
 const deliveryGrant = require('../helpers/delivery-grant');
 const { trustedClientIds, appHasRight } = require('../helpers/app-grants');
+const { readCollectionPage } = require('../helpers/collection-reader');
 
 const AS_CONTEXT = 'https://www.w3.org/ns/activitystreams';
 const DEFAULT_PAGE_SIZE = 20;
@@ -505,15 +507,8 @@ module.exports = {
           return { items: [], totalItems: 0, nextPage: null };
         }
 
-        const collection = await ctx.call('activitypub.collection.get', {
-          resourceUri: inboxUri,
-          page,
-          itemsPerPage: pageSize,
-          webId: actorUri,
-        });
-
         ctx.meta.$statusCode = 200;
-        return this.serializeCollection(collection, page, pageSize);
+        return readCollectionPage(ctx, { collectionUri: inboxUri, page, pageSize, webId: actorUri });
       },
     },
 
@@ -551,15 +546,15 @@ module.exports = {
         }
 
         // Outbox is publicly readable — use system to bypass WAC
-        const collection = await ctx.call('activitypub.collection.get', {
-          resourceUri: outboxUri,
-          page,
-          itemsPerPage: pageSize,
-          webId: 'system',
-        });
-
         ctx.meta.$statusCode = 200;
-        return this.serializeCollection(collection, page, pageSize);
+        return readCollectionPage(ctx, {
+          collectionUri: outboxUri,
+          page,
+          pageSize,
+          webId: 'system',
+          activityType: ctx.params?.type ?? ctx.meta.queryString?.type,
+          objectUri: ctx.params?.object ?? ctx.meta.queryString?.object,
+        });
       },
     },
 
@@ -839,36 +834,5 @@ module.exports = {
       }
     },
 
-    // Normalize a collection response into a consistent shape
-    serializeCollection(collection, page, pageSize) {
-      if (!collection || typeof collection !== 'object') {
-        return { items: [], totalItems: 0, nextPage: null };
-      }
-
-      const rawItems =
-        collection.orderedItems ||
-        collection['as:orderedItems'] ||
-        collection.items ||
-        collection['as:items'] ||
-        [];
-
-      const items = Array.isArray(rawItems) ? rawItems : [];
-      const totalItems =
-        typeof collection.totalItems === 'number'
-          ? collection.totalItems
-          : typeof collection['as:totalItems'] === 'number'
-            ? collection['as:totalItems']
-            : items.length;
-
-      const hasMore = items.length >= pageSize && page * pageSize < totalItems;
-
-      return {
-        items,
-        totalItems,
-        nextPage: hasMore ? page + 1 : null,
-        page,
-        pageSize,
-      };
-    },
   },
 };
