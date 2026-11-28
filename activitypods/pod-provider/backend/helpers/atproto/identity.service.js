@@ -1,12 +1,16 @@
 const base64url = require('base64url');
 const crypto = require('crypto');
+const { MoleculerError } = require('moleculer').Errors;
 const { dagCbor } = require('./atproto-utils');
+
+const PLC_TIMEOUT_MS = 15_000;
 
 const IdentityService = {
   name: 'atproto.identity',
 
   settings: {
-    plcServer: 'https://plc.directory',
+    // Overridable so development and tests never publish to the public directory.
+    plcServer: process.env.ATPROTO_PLC_URL || 'https://plc.directory',
     pdsServer: null, // Will be set from config
     baseUrl: null
   },
@@ -15,36 +19,31 @@ const IdentityService = {
     this.logger.info('Atproto Identity service started!');
   },
 
+  methods: {
+    assertPlcDid(did) {
+      if (typeof did !== 'string' || !/^did:plc:[a-z2-7]{24}$/.test(did)) {
+        throw new MoleculerError('Invalid did:plc', 400, 'INVALID_DID');
+      }
+    }
+  },
+
   actions: {
     /**
-     * Create a new DID by building, signing, and submitting a real did:plc
-     * genesis operation to the PLC directory (settings.plcServer — the real
-     * production https://plc.directory by default). The resulting DID is
-     * publicly resolvable by any relay/PDS/client, matching how a real
-     * account is provisioned on the network.
+     * Build and sign a did:plc genesis operation, without publishing it. The DID is derived from the
+     * signed operation, so the caller must store both before publishing (see
+     * helpers/atproto/provisioning.js): signing again would give a different DID.
      *
-     * Requires the caller to have already generated the account's commit
-     * and rotation secp256k1 keys and to pass their public keys in
-     * multibase form (see services/core/auth.js's signup hook) — a
-     * genesis operation's DID is derived from a hash of the operation
-     * itself, which must already reference the real public keys.
+     * Requires the account's commit and rotation secp256k1 public keys in multibase form.
      */
-    async createDid(ctx) {
-      const {
-        handle,
-        pdsServer,
-        canonicalAccountId,
-        commitPublicKeyMultibase,
-        rotationPublicKeyMultibase
-      } = ctx.params;
+    async prepareGenesis(ctx) {
+      const { handle, pdsServer, canonicalAccountId, commitPublicKeyMultibase, rotationPublicKeyMultibase } =
+        ctx.params;
 
       if (!handle) throw new Error('Handle is required');
       if (!pdsServer) throw new Error('PDS server is required');
       if (!canonicalAccountId) throw new Error('canonicalAccountId is required');
       if (!commitPublicKeyMultibase) throw new Error('commitPublicKeyMultibase is required');
       if (!rotationPublicKeyMultibase) throw new Error('rotationPublicKeyMultibase is required');
-
-      this.logger.info('Creating real did:plc for handle:', handle);
 
       // 1. Build the unsigned genesis operation per the did:plc spec
       //    (https://github.com/did-method-plc/did-method-plc).
@@ -89,23 +88,47 @@ const IdentityService = {
       const { base32 } = await import('multiformats/bases/base32');
       const did = 'did:plc:' + base32.baseEncode(opHash).slice(0, 24);
 
-      this.logger.info('Computed real did:plc:', did);
+      return { did, operation: signedOp };
+    },
 
-      // 4. Submit to the PLC directory (same JSON representation used for hashing).
-      const plcUrl = `${this.settings.plcServer}/${did}`;
-      const response = await fetch(plcUrl, {
+    /** The DID document the directory serves for `did`, or null if it has none. */
+    async resolveDid(ctx) {
+      const { did } = ctx.params;
+      this.assertPlcDid(did);
+      const response = await fetch(`${this.settings.plcServer}/${did}`, {
+        signal: AbortSignal.timeout(PLC_TIMEOUT_MS)
+      });
+      if (response.status === 404) return null;
+      if (!response.ok) throw new Error(`PLC directory lookup failed (HTTP ${response.status})`);
+      return response.json();
+    },
+
+    /** Publish a prepared genesis operation. The default directory is the public plc.directory. */
+    async publishGenesis(ctx) {
+      const { did, operation } = ctx.params;
+      this.assertPlcDid(did);
+      const response = await fetch(`${this.settings.plcServer}/${did}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(signedOp)
+        body: JSON.stringify(operation),
+        signal: AbortSignal.timeout(PLC_TIMEOUT_MS)
       });
       if (!response.ok) {
         const text = await response.text().catch(() => '');
-        throw new Error(`PLC directory rejected genesis operation (HTTP ${response.status}): ${text}`);
+        const rejected = response.status >= 400 && response.status < 500 && response.status !== 429;
+        throw new MoleculerError(
+          `PLC directory rejected genesis operation (HTTP ${response.status}): ${text.slice(0, 200)}`,
+          502,
+          'PLC_PUBLISH_FAILED',
+          { rejected }
+        );
       }
+      this.logger.info('Published to PLC directory:', did);
 
-      this.logger.info('Published to PLC directory:', plcUrl);
-
-      // 5. Persist locally too, for the existing listDids/getDid actions.
+      const handle = String(operation.alsoKnownAs?.[0] || '').replace(/^at:\/\//, '').replace(/["\\\r\n]/g, '');
+      const pdsServer = String(operation.services?.atproto_pds?.endpoint || '').replace(/["\\\r\n]/g, '');
+      const signedOp = operation;
+      // Persist locally too, for the existing listDids/getDid actions.
       try {
         await ctx.call('triplestore.dataset.create', { dataset: 'identities' });
       } catch (error) {
@@ -126,13 +149,7 @@ const IdentityService = {
         webId: 'system'
       });
 
-      return {
-        did,
-        handle,
-        pdsServer,
-        success: true,
-        message: 'did:plc genesis operation created, signed, and published to the PLC directory'
-      };
+      return { did };
     },
 
     /**
