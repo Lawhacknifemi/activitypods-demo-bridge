@@ -236,7 +236,11 @@ module.exports = {
         aliases: {
           "POST /signatures/batch": "signing.signHttpRequestsBatch",
           "POST /atproto/commit-sign": "signing.signAtprotoCommit",
-          "POST /atproto/plc-sign": "signing.signAtprotoPlcOp",
+          // Signs with a user's PLC ROTATION key, i.e. control of their identity. This server creates
+          // identities in-process, so the HTTP form stays off unless an operator asks for it.
+          ...(process.env.INTERNAL_PLC_SIGNING_ENABLED === "true"
+            ? { "POST /atproto/plc-sign": "signing.signAtprotoPlcOp" }
+            : {}),
           "GET /atproto/public-key": "signing.getAtprotoPublicKey",
         },
       },

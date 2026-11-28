@@ -4,11 +4,18 @@
  * Internal Social API — ActivityPods Backend
  *
  * Provides internal HTTP endpoints that your app backend calls to perform
- * social actions on behalf of users, without requiring OIDC from the user.
+ * social actions on behalf of users.
  *
- * All routes are protected by ACTIVITYPODS_TOKEN (Bearer token).
- * Internally, actions are executed with ctx.meta.webId = actorUri so that
- * ActivityPods enforces the correct per-actor permissions without OIDC.
+ * Who may call (Bearer token):
+ *   - The user's own token (password-login session, or Solid-OIDC) acts for that user only. A
+ *     third-party OIDC app additionally needs the matching SAI access grant.
+ *   - A delivery grant (see helpers/delivery-grant.js) publishes the one post it names.
+ *   - The service token (ACTIVITYPODS_TOKEN) CANNOT act for a user. It only verifies passwords and
+ *     reads public data (GET /actor, GET /record-cid).
+ * Actions run with ctx.meta.webId = actorUri so ActivityPods enforces per-actor permissions.
+ *
+ *   POST /delivery-grant   (user token) Body: { actorUri: string; ref: string }
+ *        → 201 { grant: string; expiresAt: string }
  *
  * Routes registered under /api/internal/social:
  *
@@ -78,6 +85,8 @@ const crypto = require('crypto');
 const { Errors: WebErrors } = require('moleculer-web');
 const { MoleculerError } = require('moleculer').Errors;
 const userSessionToken = require('../helpers/user-session-token');
+const deliveryGrant = require('../helpers/delivery-grant');
+const { trustedClientIds, appHasRight } = require('../helpers/app-grants');
 
 const AS_CONTEXT = 'https://www.w3.org/ns/activitystreams';
 const DEFAULT_PAGE_SIZE = 20;
@@ -94,6 +103,7 @@ module.exports = {
     'auth.account',
     'atproto',
     'identitybindings',
+    'oauth-introspection',
   ],
 
   settings: {
@@ -123,7 +133,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false, limit: '256kb' } },
-        onBeforeCall: (ctx, _route, req) => {
+        onBeforeCall: async (ctx, _route, req) => {
           const authHeader = (
             req.headers.authorization ||
             req.headers.Authorization ||
@@ -141,16 +151,7 @@ module.exports = {
           if (this.safeTokenEquals(bearerToken, token)) {
             ctx.meta.isMasterCall = true;
           } else {
-            const actorUri = this.verifyUserToken(token);
-            if (!actorUri) {
-              throw new WebErrors.UnAuthorizedError(
-                WebErrors.ERR_INVALID_TOKEN,
-                null,
-                'Unauthorized',
-              );
-            }
-            ctx.meta.isMasterCall = false;
-            ctx.meta.authenticatedActorUri = actorUri;
+            await this.authenticateCaller(ctx, token);
           }
 
           ctx.meta.$responseHeaders = {
@@ -170,6 +171,7 @@ module.exports = {
           'GET  /outbox':      'internal-social-api.getOutbox',
           'PUT  /profile':     'internal-social-api.updateProfile',
           'POST /auth/verify': 'internal-social-api.verifyPassword',
+          'POST /delivery-grant': 'internal-social-api.issueDeliveryGrant',
         },
       },
       toBottom: false,
@@ -193,12 +195,16 @@ module.exports = {
         const activity = ctx.params?.activity;
         const targetProtocol = ctx.params?.targetProtocol === 'activitypods' ? 'activitypods' : 'all';
 
-        if (!ctx.meta.isMasterCall && ctx.meta.authenticatedActorUri !== actorUri) {
-          throw new MoleculerError('Forbidden: Token does not match requested actor', 403, 'FORBIDDEN');
-        }
-
         if (!activity || typeof activity !== 'object' || Array.isArray(activity)) {
           throw new MoleculerError('activity must be an object', 400, 'INVALID_INPUT');
+        }
+        if (ctx.meta.deliveryGrant) {
+          this.requireGrant(ctx, actorUri, deliveryGrant.grantCoversActivity(ctx.meta.deliveryGrant, activity));
+        } else {
+          await this.requireActor(ctx, actorUri, 'apods:PostOutbox');
+        }
+        if (activity.actor !== undefined && activity.actor !== actorUri) {
+          throw new MoleculerError('activity.actor must be the requested actor', 403, 'FORBIDDEN');
         }
 
         this.validateHttpUrl(actorUri, 'actorUri');
@@ -208,7 +214,6 @@ module.exports = {
           actorUri,
           webId: 'system',
         });
-        this.logger.info("[postToOutbox] actor fetched:", actorUri, "actor keys:", Object.keys(actor || {}), "actor details:", JSON.stringify(actor, null, 2));
         if (!actor) {
           ctx.meta.$statusCode = 404;
           return { error: 'not_found', message: `Actor not found: ${actorUri}` };
@@ -232,9 +237,10 @@ module.exports = {
         // an absolute-IRI key does, regardless of context — see
         // atproto.bridge.handleActivityPubPost for the read side.
         const posted = await ctx.call('activitypub.outbox.post', {
+          ...activity,
+          // After the spread: the activity must not be able to choose another outbox.
           collectionUri: outboxUri,
           accept: 'application/ld+json',
-          ...activity,
           ...(targetProtocol === 'activitypods'
             ? { 'https://activitypods.org/ns#targetProtocol': 'activitypods' }
             : {}),
@@ -262,8 +268,11 @@ module.exports = {
         const actorUri = this.requireString(ctx.params?.actorUri, 'actorUri');
         ctx.meta.dataset = this.getDataset(actorUri);
 
-        if (!ctx.meta.isMasterCall && ctx.meta.authenticatedActorUri !== actorUri) {
-          throw new MoleculerError('Forbidden: Token does not match requested actor', 403, 'FORBIDDEN');
+        if (ctx.meta.deliveryGrant) {
+          const coversPost = ctx.params?.canonicalRefId === ctx.meta.deliveryGrant.ref && !ctx.params?.replyToUri;
+          this.requireGrant(ctx, actorUri, coversPost);
+        } else {
+          await this.requireActor(ctx, actorUri, 'apods:PostOutbox');
         }
 
         this.validateHttpUrl(actorUri, 'actorUri');
@@ -351,9 +360,7 @@ module.exports = {
         const actorUri = this.requireString(ctx.params?.actorUri, 'actorUri');
         ctx.meta.dataset = this.getDataset(actorUri);
 
-        if (!ctx.meta.isMasterCall && ctx.meta.authenticatedActorUri !== actorUri) {
-          throw new MoleculerError('Forbidden: Token does not match requested actor', 403, 'FORBIDDEN');
-        }
+        await this.requireActor(ctx, actorUri, 'apods:PostOutbox');
 
         this.validateHttpUrl(actorUri, 'actorUri');
 
@@ -401,6 +408,9 @@ module.exports = {
     // =========================================================================
     getRecordCid: {
       async handler(ctx) {
+        if (ctx.meta.deliveryGrant) {
+          throw new MoleculerError('A delivery grant cannot read records', 403, 'FORBIDDEN');
+        }
         const actorUri = this.requireString(
           ctx.params?.actorUri ?? ctx.meta.queryString?.actorUri,
           'actorUri',
@@ -473,9 +483,7 @@ module.exports = {
         );
         ctx.meta.dataset = this.getDataset(actorUri);
 
-        if (!ctx.meta.isMasterCall && ctx.meta.authenticatedActorUri !== actorUri) {
-          throw new MoleculerError('Forbidden: Token does not match requested actor', 403, 'FORBIDDEN');
-        }
+        await this.requireActor(ctx, actorUri, 'apods:ReadInbox');
 
         this.validateHttpUrl(actorUri, 'actorUri');
 
@@ -520,9 +528,7 @@ module.exports = {
         );
         ctx.meta.dataset = this.getDataset(actorUri);
 
-        if (!ctx.meta.isMasterCall && ctx.meta.authenticatedActorUri !== actorUri) {
-          throw new MoleculerError('Forbidden: Token does not match requested actor', 403, 'FORBIDDEN');
-        }
+        await this.requireActor(ctx, actorUri, 'apods:ReadOutbox');
 
         this.validateHttpUrl(actorUri, 'actorUri');
 
@@ -566,9 +572,7 @@ module.exports = {
         const actorUri = this.requireString(ctx.params?.actorUri, 'actorUri');
         ctx.meta.dataset = this.getDataset(actorUri);
 
-        if (!ctx.meta.isMasterCall && ctx.meta.authenticatedActorUri !== actorUri) {
-          throw new MoleculerError('Forbidden: Token does not match requested actor', 403, 'FORBIDDEN');
-        }
+        await this.requireActor(ctx, actorUri, 'apods:UpdateWebId');
 
         this.validateHttpUrl(actorUri, 'actorUri');
 
@@ -620,6 +624,25 @@ module.exports = {
     // POST /auth/verify
     // Body: { canonicalAccountId: string; password: string }
     // =========================================================================
+    // =========================================================================
+    // POST /delivery-grant
+    // Body: { actorUri: string; ref: string }  → 201 { grant, expiresAt }
+    // =========================================================================
+    issueDeliveryGrant: {
+      async handler(ctx) {
+        const actorUri = this.requireString(ctx.params?.actorUri, 'actorUri');
+        const ref = this.requireString(ctx.params?.ref, 'ref');
+        // Needs the user's own token: a grant cannot be used to mint further grants.
+        await this.requireActor(ctx, actorUri, 'apods:PostOutbox');
+        if (!deliveryGrant.isOwnPostUri(actorUri, ref)) {
+          throw new MoleculerError('ref must be a post of the requested actor', 400, 'INVALID_INPUT');
+        }
+        const { grant, exp } = deliveryGrant.issueDeliveryGrant({ actorUri, ref }, this.userTokenSecret());
+        ctx.meta.$statusCode = 201;
+        return { grant, expiresAt: new Date(exp).toISOString() };
+      },
+    },
+
     verifyPassword: {
       async handler(ctx) {
         if (!ctx.meta.isMasterCall) {
@@ -688,9 +711,55 @@ module.exports = {
       return userSessionToken.generateUserToken(actorUri, secret);
     },
 
-    verifyUserToken(token) {
-      const secret = userSessionToken.getUserTokenSecret(this.settings.auth.bearerToken);
-      return userSessionToken.verifyUserToken(token, secret)?.actorUri || null;
+    userTokenSecret() {
+      return userSessionToken.getUserTokenSecret(this.settings.auth.bearerToken);
+    },
+
+    /** Identify a caller that is not the service itself; throws if the token is not accepted. */
+    async authenticateCaller(ctx, token) {
+      const unauthorized = () =>
+        new WebErrors.UnAuthorizedError(WebErrors.ERR_INVALID_TOKEN, null, 'Unauthorized');
+      ctx.meta.isMasterCall = false;
+
+      if (deliveryGrant.isDeliveryGrant(token)) {
+        const grant = deliveryGrant.verifyDeliveryGrant(token, this.userTokenSecret());
+        if (!grant) throw unauthorized();
+        ctx.meta.deliveryGrant = grant;
+        return;
+      }
+
+      // Same validation the sidecar relies on: password sessions and this provider's Solid-OIDC tokens.
+      const result = await ctx.call('oauth-introspection.introspect', { token });
+      if (!result.active) throw unauthorized();
+      if (result.token_type === 'oidc') {
+        if (!result.client_id) throw unauthorized();
+        ctx.meta.appClientId = result.client_id;
+      }
+      ctx.meta.authenticatedActorUri = result.canonical_account_id;
+    },
+
+    /** The caller must be this user, and an app acting for them must hold `right`. */
+    async requireActor(ctx, actorUri, right) {
+      if (ctx.meta.isMasterCall) {
+        throw new MoleculerError(
+          "The service token cannot act for a user; send the user's own token",
+          403,
+          'FORBIDDEN',
+        );
+      }
+      if (!ctx.meta.authenticatedActorUri || ctx.meta.authenticatedActorUri !== actorUri) {
+        throw new MoleculerError('Forbidden: Token does not match requested actor', 403, 'FORBIDDEN');
+      }
+      const app = ctx.meta.appClientId;
+      if (app && !trustedClientIds().includes(app) && !(await appHasRight(ctx, app, actorUri, right))) {
+        throw new MoleculerError(`This app has not been granted ${right}`, 403, 'FORBIDDEN');
+      }
+    },
+
+    requireGrant(ctx, actorUri, coversRequest) {
+      if (ctx.meta.deliveryGrant.actorUri !== actorUri || !coversRequest) {
+        throw new MoleculerError('The delivery grant does not cover this request', 403, 'FORBIDDEN');
+      }
     },
 
     parseBearerToken(authHeader) {
