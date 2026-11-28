@@ -119,9 +119,9 @@ export default {
     auth: {
       bearerToken: process.env.ACTIVITYPODS_TOKEN || process.env.INTERNAL_API_TOKEN || process.env.SIDECAR_TOKEN || '',
       oauthSessionCookieName: process.env.OAUTH_SESSION_COOKIE_NAME || 'oauth_session',
-      oauthSessionSecret: String(
-        process.env.OAUTH_SESSION_SECRET || process.env.ACTIVITYPODS_TOKEN || 'dev-oauth-session-secret'
-      ),
+      // No fallback: with a guessable or shared secret anyone holding it could forge a session
+      // cookie for any user. Cookie sessions are ignored unless this is set.
+      oauthSessionSecret: String(process.env.OAUTH_SESSION_SECRET || ''),
       cookieResolverAction: process.env.STREAMING_PRINCIPAL_COOKIE_RESOLVER_ACTION || '',
       tokenCookieNames: String(
         process.env.STREAMING_PRINCIPAL_TOKEN_COOKIE_NAMES || 'access_token,token,jwt,id_token'

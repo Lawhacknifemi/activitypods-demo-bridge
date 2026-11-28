@@ -11,6 +11,6 @@ module.exports = {
     enableFederation: true,
     enableFirehose: true,
     enableAppview: true,
-    jwtSecret: process.env.JWT_SECRET || CONFIG.JWT_SECRET || 'activitypods-federation-secret'
+    jwtSecret: process.env.JWT_SECRET || CONFIG.JWT_SECRET || ''
   }
 }; 

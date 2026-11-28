@@ -24,7 +24,7 @@ const FederationService = {
     appviewAuthCache: new Map(),
     appviewAuthTTL: 60 * 60 * 1000, // 1 hour
     // JWT configuration
-    jwtSecret: process.env.JWT_SECRET || 'your-secret-key',
+    jwtSecret: process.env.JWT_SECRET || '', // no default: AppView calls are off without one
     // Federation settings
     enableFederation: true,
     enableFirehose: true,
@@ -411,6 +411,10 @@ const FederationService = {
      * Initialize appview authentication
      */
     async initializeAppviewAuth() {
+      if (!this.settings.jwtSecret) {
+        this.logger.warn('JWT_SECRET is not set: AppView notifications are disabled');
+        return;
+      }
       // Generate a simple auth token for appview
       const payload = {
         iss: this.settings.baseUri,
@@ -445,6 +449,7 @@ const FederationService = {
       // Refresh auth
       this.initializeAppviewAuth();
       const newCached = this.settings.appviewAuthCache.get('auth');
+      if (!newCached) return null;
       
       return {
         'Authorization': `Bearer ${newCached.token}`,
@@ -456,10 +461,12 @@ const FederationService = {
      * Notify appview server of updates
      */
     async notifyAppviewServer(message) {
+      const headers = this.getAppviewAuth();
+      if (!headers) return;
       try {
         const response = await fetch(`https://${this.settings.appviewServer}/xrpc/com.atproto.sync.notifyOfUpdate`, {
           method: 'POST',
-          headers: this.getAppviewAuth(),
+          headers,
           body: JSON.stringify(message)
         });
         

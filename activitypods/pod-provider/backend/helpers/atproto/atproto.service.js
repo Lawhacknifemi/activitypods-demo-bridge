@@ -1,5 +1,6 @@
 const { tidNow, hashToCid, cleanObject, dagCbor, Repo } = require('../../helpers/atproto/atproto-utils');
 const { Errors: WebErrors } = require('moleculer-web');
+const { appHasRight } = require('../app-grants');
 const { MoleculerError } = require('moleculer').Errors;
 
 const AtprotoService = {
@@ -94,6 +95,7 @@ const AtprotoService = {
       const recordCid = await hashToCid(recordBytes);
       this.logger.info('Record CID:', recordCid.toString());
       
+      canonicalAccountId = await this.requireSigningAccount(ctx, did, canonicalAccountId);
       const repo = await this.loadRepo(ctx, did, canonicalAccountId);
       
       // Add record to repository's MST (tree.add returns a new immutable tree)
@@ -431,10 +433,7 @@ const AtprotoService = {
       this.assertValidRecordPath(collection, rkey);
 
       // In-process callers are trusted, but the signing identity must still be the DID's own account.
-      if (!canonicalAccountId) {
-        const binding = await ctx.call('identitybindings.getByDid', { did });
-        canonicalAccountId = binding?.canonicalAccountId;
-      }
+      canonicalAccountId = await this.requireSigningAccount(ctx, did, canonicalAccountId);
 
       const path = `${collection}/${rkey}`;
       const repo = await this.loadRepo(ctx, did, canonicalAccountId);
@@ -511,10 +510,7 @@ const AtprotoService = {
       this.assertValidRecordPath(collection, rkey);
 
       // In-process callers are trusted, but the signing identity must still be the DID's own account.
-      if (!canonicalAccountId) {
-        const binding = await ctx.call('identitybindings.getByDid', { did });
-        canonicalAccountId = binding?.canonicalAccountId;
-      }
+      canonicalAccountId = await this.requireSigningAccount(ctx, did, canonicalAccountId);
 
       const path = `${collection}/${rkey}`;
       const repo = await this.loadRepo(ctx, did, canonicalAccountId);
@@ -716,6 +712,16 @@ const AtprotoService = {
       }
     },
 
+    /** The account whose key signs this DID's commits. Writes are refused without one. */
+    async requireSigningAccount(ctx, did, canonicalAccountId) {
+      if (canonicalAccountId) return canonicalAccountId;
+      const binding = await ctx.call('identitybindings.getByDid', { did });
+      if (!binding?.canonicalAccountId) {
+        throw new MoleculerError('No account on this server can sign for this DID', 422, 'SIGNING_UNAVAILABLE');
+      }
+      return binding.canonicalAccountId;
+    },
+
     /** The N-triples the record read routes query. All literals are escaped. */
     buildRecordTriples({ did, collection, rkey, cid, commitResult, record, publishedAt, canonicalRefId }) {
       const subject = `<${this.settings.baseUri || 'https://example.com'}/atproto/${did}/${collection}/${rkey}>`;
@@ -844,20 +850,8 @@ const AtprotoService = {
       }
 
       // Token belongs to an app acting on the user's behalf: it must hold PostOutbox for this user.
-      if (ctx.meta.impersonatedUser) {
-        const account = await ctx.call('auth.account.findByWebId', { webId: userWebId });
-        const grants = await ctx.call(
-          'access-grants.getForApp',
-          { appUri: caller, podOwner: userWebId },
-          { meta: { dataset: account?.username } }
-        );
-        const allowed = (grants || []).some(g => {
-          const rights = g['apods:hasSpecialRights'];
-          return (Array.isArray(rights) ? rights : [rights]).includes('apods:PostOutbox');
-        });
-        if (!allowed) {
-          throw new WebErrors.ForbiddenError('This app has not been granted permission to post as you');
-        }
+      if (ctx.meta.impersonatedUser && !(await appHasRight(ctx, caller, userWebId, 'apods:PostOutbox'))) {
+        throw new WebErrors.ForbiddenError('This app has not been granted permission to post as you');
       }
 
       return { canonicalAccountId: binding.canonicalAccountId, userWebId };

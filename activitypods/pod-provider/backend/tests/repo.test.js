@@ -94,3 +94,24 @@ test('after a restart the tree is reloaded and further writes build on it', asyn
     'commit signature verifies'
   );
 });
+
+test('without a signing key nothing is committed', async () => {
+  const store = triplestore();
+  await assert.rejects(Repo.initialize(DID, store.storage, null, null, null), { type: 'SIGNING_UNAVAILABLE' });
+  await assert.rejects(Repo.initialize(DID, store.storage, async () => ({}), null, 'https://pod.example/alice'), {
+    type: 'SIGNING_FAILED'
+  });
+  assert.strictEqual(store.commits.length, 0);
+});
+
+test('a failed read of the latest commit does not start a new repository', async () => {
+  const store = triplestore();
+  await open(store);
+  const flaky = async (action, params) => {
+    if (action === 'query' && !params.query.includes('atproto:Block')) throw new Error('triplestore unavailable');
+    return store.storage(action, params);
+  };
+  await assert.rejects(Repo.initialize(DID, flaky, signCall, null, 'https://pod.example/alice'), /unavailable/);
+  assert.strictEqual(store.commits.length, 1);
+});
+

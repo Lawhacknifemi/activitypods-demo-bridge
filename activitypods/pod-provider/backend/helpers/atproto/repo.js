@@ -1,6 +1,7 @@
 // repo.js - Repository implementation for SemApps atproto package
 
 const { EventEmitter } = require('events');
+const { MoleculerError } = require('moleculer').Errors;
 const { tidNow, hashToCid, cleanObject } = require('./atproto-utils');
 const { RepoTree } = require('./repo-tree');
 
@@ -14,9 +15,8 @@ class Repo extends EventEmitter {
         this.did = did;
         this.storage = storage; // RDF storage instead of SQLite
         // signCall(params) -> Promise<{ signatureBase64Url }>, bound to
-        // ctx.call('signing.signAtprotoCommit', params). Null in contexts
-        // (e.g. tests) where no account/signing context is available —
-        // commits are then left unsigned, same as historical behavior.
+        // ctx.call('signing.signAtprotoCommit', params). Only read paths (CAR export) may leave it
+        // null: creating a commit without it fails.
         this.signCall = signCall;
         this.canonicalAccountId = canonicalAccountId || null;
         this.tree = tree || RepoTree.empty(cid => this.readBlockBytes(cid));
@@ -108,37 +108,36 @@ class Repo extends EventEmitter {
     }
 
     /**
-     * Sign an unsigned commit object (if a signing callback is available) and
-     * return the final commit bytes/CID computed from the SIGNED bytes, per
-     * the atproto commit signing spec. Falls back to leaving the commit
-     * unsigned when no signCall/canonicalAccountId is configured (e.g. in
-     * tests), matching the historical unsigned behavior.
+     * Sign an unsigned commit object and return the final commit bytes/CID computed from the
+     * SIGNED bytes, per the atproto commit signing spec. There is no unsigned fallback: a commit
+     * that cannot be signed is not a commit, and must never be stored.
      * @param {Object} unsignedCommit - Commit object without `sig`
-     * @param {string} rev - The commit's TID revision
-     * @returns {{ commit: Object, commitBlob: Uint8Array, commitCid: any }}
+     * @param {string} rev - Commit revision
      */
     async _finalizeCommit(unsignedCommit, rev) {
-        let finalCommit = unsignedCommit;
-
-        if (this.signCall && this.canonicalAccountId) {
-            const unsignedBytes = await this.encodeCommit(unsignedCommit);
-            const { signatureBase64Url } = await this.signCall({
-                canonicalAccountId: this.canonicalAccountId,
-                did: this.did,
-                unsignedCommitBytesBase64: Buffer.from(unsignedBytes).toString('base64'),
-                rev
-            });
-            finalCommit = cleanObject({
-                ...unsignedCommit,
-                sig: Buffer.from(signatureBase64Url, 'base64url')
-            });
-        } else {
-            this.logger.warn(
-                `Repo ${this.did}: signing commit unsigned — no signCall/canonicalAccountId configured`
+        if (!this.signCall || !this.canonicalAccountId) {
+            throw new MoleculerError(
+                `Cannot sign for ${this.did}: no account signing key available`,
+                422,
+                'SIGNING_UNAVAILABLE'
             );
         }
+        const unsignedBytes = await this.encodeCommit(unsignedCommit);
+        const { signatureBase64Url } = await this.signCall({
+            canonicalAccountId: this.canonicalAccountId,
+            did: this.did,
+            unsignedCommitBytesBase64: Buffer.from(unsignedBytes).toString('base64'),
+            rev
+        });
+        if (!signatureBase64Url) {
+            throw new MoleculerError(`Signing returned no signature for ${this.did}`, 500, 'SIGNING_FAILED');
+        }
+        const finalCommit = {
+            ...unsignedCommit,
+            sig: Buffer.from(signatureBase64Url, 'base64url')
+        };
 
-        // commitCid MUST be computed from the final (signed, if available) bytes.
+        // commitCid MUST be computed from the final, signed bytes.
         const commitBlob = await this.encodeCommit(finalCommit);
         const commitCid = await hashToCid(commitBlob);
 
@@ -278,36 +277,18 @@ class Repo extends EventEmitter {
             LIMIT 1
         `;
         
-        this.logger.info('Querying for latest commit with query:', query);
-        
-        try {
-            const result = await this.storage('query', { query, dataset: this.did, webId: 'system' });
-            this.logger.info('Query result:', JSON.stringify(result, null, 2));
-            
-            // Handle both array format and results.bindings format
-            let bindings = [];
-            if (Array.isArray(result)) {
-                bindings = result;
-            } else if (result.results && result.results.bindings) {
-                bindings = result.results.bindings;
-            }
-            
-            if (bindings.length > 0) {
-                const binding = bindings[0];
-                this.logger.info('Found commit binding:', binding);
-                return {
-                    seq: parseInt(binding.seq.value),
-                    cid: binding.commitCid.value,
-                    commit: JSON.parse(binding.commitData.value)
-                };
-            } else {
-                this.logger.warn('No commit bindings found in result');
-            }
-        } catch (error) {
-            this.logger.error('Error querying for commits:', error);
-        }
-        
-        return null;
+        const result = await this.storage('query', { query, dataset: this.did, webId: 'system' });
+        // Handle both array format and results.bindings format
+        const bindings = Array.isArray(result) ? result : result.results?.bindings || [];
+        if (bindings.length === 0) return null;
+
+        // Errors propagate: reporting "no commits" after a failed read would restart the repository.
+        const binding = bindings[0];
+        return {
+            seq: parseInt(binding.seq.value),
+            cid: binding.commitCid.value,
+            commit: JSON.parse(binding.commitData.value)
+        };
     }
 
     /**
