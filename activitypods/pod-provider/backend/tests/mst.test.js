@@ -131,7 +131,7 @@ test('every insert produces the canonical tree, whatever the order', async () =>
   }
 });
 
-test('mixed inserts and deletes stay canonical, including after a reload', async () => {
+test('mixed inserts, updates and deletes stay canonical, including after a reload', async () => {
   for (let seed = 1; seed <= 150; seed += 1) {
     const random = rng(seed + 1000);
     const keys = pickKeys(random, 20);
@@ -139,7 +139,10 @@ test('mixed inserts and deletes stay canonical, including after a reload', async
     const values = new Map();
     for (let step = 0; step < 80; step += 1) {
       const key = keys[Math.floor(random() * keys.length)];
-      if (values.has(key)) {
+      if (values.has(key) && random() < 0.3) {
+        values.set(key, valueFor(`${key}#${step}`));
+        tree = await tree.update(key, values.get(key));
+      } else if (values.has(key)) {
         values.delete(key);
         tree = await tree.delete(key);
       } else {
@@ -164,7 +167,8 @@ test('a repo emptied by deletes accepts new records canonically', async () => {
   }
 });
 
-test('deleting a missing key is an error', async () => {
+test('deleting or updating a missing key is an error', async () => {
   const tree = await MST.create(new MemoryStorage()).add(POOL[0][0], valueFor(POOL[0][0]));
   await assert.rejects(tree.delete(POOL[0][1]), /no record with key/);
+  await assert.rejects(tree.update(POOL[0][1], valueFor(POOL[0][1])), /no record with key/);
 });

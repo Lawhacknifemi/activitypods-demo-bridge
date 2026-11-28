@@ -333,6 +333,28 @@ class MST {
     return [left, right];
   }
 
+  // ── Update ─────────────────────────────────────────────────────────────────
+
+  // Replace the value of an existing key. The tree's shape depends only on the keys, so only the
+  // nodes on the path to this one change.
+  async update(key, val) {
+    ensureValidMstKey(key);
+    if (val === null || val === undefined) throw new Error('MST.update: value cannot be null');
+    const entries = await this.getEntries();
+    const idx     = this._findGtOrEqualLeafIndex(entries, key);
+    const found   = entries[idx];
+
+    if (found && found.isLeaf() && found.key === key) {
+      return this._newTree([...entries.slice(0, idx), new NodeEntry('leaf', key, val), ...entries.slice(idx + 1)]);
+    }
+    const prev = entries[idx - 1];
+    if (prev && prev.isTree()) {
+      const sub = await prev.tree.update(key, val);
+      return this._newTree([...entries.slice(0, idx - 1), new NodeEntry('tree', '', null, sub), ...entries.slice(idx)]);
+    }
+    throw new Error(`MST: no record with key: ${key}`);
+  }
+
   // ── Deletion ───────────────────────────────────────────────────────────────
   //
   // Ported from the reference atproto MST (@atproto/repo). The result must be *canonical*: exactly the

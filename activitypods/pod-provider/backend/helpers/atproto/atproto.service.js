@@ -37,8 +37,8 @@ const AtprotoService = {
     },
 
     async updateRecordAuthed(ctx) {
-      await this.authorizeWrite(ctx, ctx.params.did);
-      return this.actions.updateRecord(ctx.params, { parentCtx: ctx });
+      const { canonicalAccountId } = await this.authorizeWrite(ctx, ctx.params.did);
+      return this.actions.updateRecord({ ...ctx.params, canonicalAccountId }, { parentCtx: ctx });
     },
 
     async deleteRecordAuthed(ctx) {
@@ -84,6 +84,9 @@ const AtprotoService = {
       
       // Generate rkey if not provided
       const recordKey = rkey || tidNow();
+      // Interpolated into IRIs/SPARQL below.
+      this.assertValidDid(did);
+      this.assertValidRecordPath(collection, recordKey);
       
       // Clean the record to remove any undefined values
       const cleanedRecord = cleanObject(record);
@@ -112,19 +115,16 @@ const AtprotoService = {
       await repo.storeBlock(recordCid.toString(), recordBytes);
       
       // Also store in RDF for compatibility - using simple RDF triples instead of JSON-LD
-      const recordUri = `${this.settings.baseUri || 'https://example.com'}/atproto/${did}/${collection}/${recordKey}`;
-      const atprotoRecord = `
-        <${recordUri}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://atproto.com/ns#Record> .
-        <${recordUri}> <https://atproto.com/ns#hasCollection> "${collection}" .
-        <${recordUri}> <https://atproto.com/ns#hasRkey> "${recordKey}" .
-        <${recordUri}> <https://atproto.com/ns#hasCid> "${recordCid.toString()}" .
-        <${recordUri}> <https://atproto.com/ns#hasCommitCid> "${commitResult.commitCid}" .
-        <${recordUri}> <https://atproto.com/ns#hasCommitSeq> "${commitResult.commitSeq}" .
-        <${recordUri}> <https://www.w3.org/ns/activitystreams#published> "${new Date().toISOString()}"^^<http://www.w3.org/2001/XMLSchema#dateTime> .
-        <${recordUri}> <https://atproto.com/ns#did> "${did}" .
-        <${recordUri}> <https://atproto.com/ns#recordData> "${JSON.stringify(cleanedRecord).replace(/"/g, '\\"')}" .
-        ${canonicalRefId ? `<${recordUri}> <https://atproto.com/ns#canonicalRefId> "${String(canonicalRefId).replace(/"/g, '\\"')}" .` : ''}
-      `;
+      const atprotoRecord = this.buildRecordTriples({
+        did,
+        collection,
+        rkey: recordKey,
+        cid: recordCid.toString(),
+        commitResult,
+        record: cleanedRecord,
+        publishedAt: new Date().toISOString(),
+        canonicalRefId
+      });
       
       try {
         // Store in triplestore
@@ -413,115 +413,79 @@ const AtprotoService = {
 
     // Enhanced updateRecord with commit chaining
     async updateRecord(ctx) {
-      // Handle both direct calls and REST API calls
-      let { collection, rkey, did, record } = ctx.params;
-      
-      
-      // For REST API calls, moleculer-web merges URL params with request body
-      // So ctx.params contains both URL parameters and the record data
-      // We need to extract the record data by removing the URL parameters
+      const { did, collection, rkey } = ctx.params;
+      let { record, canonicalAccountId } = ctx.params;
+      // Over REST the body is merged with the URL parameters: whatever else is left is the record.
       if (!record) {
-        // Create a copy of ctx.params and remove the URL parameters
-        const allParams = { ...ctx.params };
-        delete allParams.did;
-        delete allParams.collection;
-        delete allParams.rkey;
-        
-        // If there are remaining parameters, they are the record data
-        if (Object.keys(allParams).length > 0) {
-          record = allParams;
-        }
+        const { did: _d, collection: _c, rkey: _r, canonicalAccountId: _a, record: _x, ...rest } = ctx.params;
+        if (Object.keys(rest).length > 0) record = rest;
       }
-      
-      // URL parameters are already in ctx.params from moleculer-web
-      did = ctx.params.did || did;
-      collection = ctx.params.collection || collection;
-      rkey = ctx.params.rkey || rkey;
-
-      this.logger.info('Updating atproto record:', { collection, rkey, did });
-
-      // Validation
       if (!collection || !rkey || !did || !record) {
-        throw new Error('Missing required parameters: collection, rkey, did, record');
+        throw new MoleculerError('Missing required parameters: collection, rkey, did, record', 400, 'MISSING_PARAMETERS');
+      }
+      this.assertValidDid(did);
+      this.assertValidRecordPath(collection, rkey);
+
+      // In-process callers are trusted, but the signing identity must still be the DID's own account.
+      if (!canonicalAccountId) {
+        const binding = await ctx.call('identitybindings.getByDid', { did });
+        canonicalAccountId = binding?.canonicalAccountId;
       }
 
+      const path = `${collection}/${rkey}`;
+      const repo = await this.loadRepo(ctx, did, canonicalAccountId);
+      const oldCid = await repo.tree.get(path);
+      if (!oldCid) {
+        throw new MoleculerError(`Record not found: ${path}`, 404, 'RECORD_NOT_FOUND');
+      }
+
+      const { dagCbor, hashToCid } = require('../../helpers/atproto/atproto-utils');
+      const cleanedRecord = cleanObject(record);
+      const recordBytes = await dagCbor.encode(cleanedRecord);
+      const cid = (await hashToCid(recordBytes)).toString();
+      const uri = `at://${did}/${path}`;
+      if (cid === oldCid) {
+        return { uri, cid, success: true, message: 'Record unchanged' };
+      }
+
+      const update = query => ctx.call('triplestore.update', { query, dataset: did, webId: 'system' });
+      const previousTree = repo.tree;
+      let commitResult;
       try {
-        // Get repository for this DID
-        let repo = this.settings.repositories.get(did);
-        if (!repo) {
-          throw new Error(`Repository not found for DID: ${did}`);
-        }
-
-        // Check if record exists
-        const recordKey = `${collection}/${rkey}`;
-        const existingEntry = await repo.tree.get(recordKey);
-        if (!existingEntry) {
-          throw new Error(`Record not found: ${recordKey}`);
-        }
-
-        // Clean the record data
-        const cleanedRecord = cleanObject(record);
-        this.logger.info('Cleaned record for update:', cleanedRecord);
-
-        // Generate new CID for updated record
-        const { dagCbor, hashToCid } = require('../../helpers/atproto/atproto-utils');
-        const recordBytes = await dagCbor.encode(cleanedRecord);
-        const recordCid = await hashToCid(recordBytes);
-        this.logger.info('Updated record CID:', recordCid.toString());
-
-        // Update record in MST
-        await repo.tree.add(recordKey, {
-          uri: `at://${did}/${recordKey}`,
-          cid: recordCid.toString(),
-          value: cleanedRecord,
-          createdAt: new Date().toISOString()
-        });
-
-        // Create commit for this update
-        const commitResult = await repo.createCommit(collection, rkey, recordCid.toString());
-        this.logger.info('Update commit created:', commitResult.commitCid);
-
-        // Update RDF record
-        const atprotoRecord = {
-          '@context': {
-            '@vocab': 'https://atproto.com/ns#',
-            'as': 'https://www.w3.org/ns/activitystreams#'
-          },
-          '@id': `${this.settings.baseUri || 'https://example.com'}/atproto/${did}/${collection}/${rkey}`,
-          '@type': ['Record'],
-          'hasCollection': collection,
-          'hasRkey': rkey,
-          'hasCid': recordCid.toString(),
-          'hasCommitCid': commitResult.commitCid,
-          'hasCommitSeq': commitResult.commitSeq,
-          'createdAt': new Date().toISOString(),
-          'did': did,
-          'recordData': cleanedRecord
-        };
-
-        // Update in triplestore
-        await ctx.call('triplestore.update', {
-          resource: atprotoRecord,
-          contentType: 'application/json',
-          dataset: did,
-          webId: 'system'
-        });
-
-        this.logger.info('Record updated in triplestore and repository successfully');
-
-        return {
-          uri: `at://${did}/${collection}/${rkey}`,
-          cid: recordCid.toString(),
-          commitCid: commitResult.commitCid,
-          commitSeq: commitResult.commitSeq,
-          success: true,
-          message: 'Record updated with proper atproto CID and repository storage'
-        };
-
+        repo.tree = await previousTree.update(path, cid);
+        await repo.storeTreeDiff(previousTree);
+        await repo.storeBlock(cid, recordBytes);
+        // createCommit inserts the new record reference, so the old one has to go first.
+        await update(`DELETE WHERE { <${did}/records/${path}> ?p ?o }`);
+        commitResult = await repo.createCommit(collection, rkey, cid, new Set(), { action: 'update' });
       } catch (error) {
+        // The in-memory tree must never run ahead of what was actually committed.
+        repo.tree = previousTree;
         this.logger.error('Failed to update record:', error);
         throw new Error(`Failed to update record: ${error.message}`);
       }
+
+      // Replace what the read routes see, keeping the original publication date and cross-protocol link.
+      await update(`
+        PREFIX atproto: <https://atproto.com/ns#>
+        PREFIX as: <https://www.w3.org/ns/activitystreams#>
+        DELETE { ?s ?p ?o }
+        WHERE {
+          ?s a atproto:Record ; atproto:hasCollection "${collection}" ; atproto:hasRkey "${rkey}" ; ?p ?o .
+          FILTER(?p != as:published && ?p != atproto:canonicalRefId)
+        }`);
+      await ctx.call('triplestore.insert', {
+        resource: this.buildRecordTriples({ did, collection, rkey, cid, commitResult, record: cleanedRecord }),
+        contentType: 'application/n-triples',
+        dataset: did,
+        webId: 'system'
+      });
+      await this.dropBlockIfUnused(ctx, repo, did, oldCid);
+      await this.announceCommit(ctx, repo, { did, canonicalAccountId, commitResult }, [
+        { action: 'update', collection, rkey, uri, cid, record: cleanedRecord }
+      ]);
+
+      return { uri, cid, commitCid: commitResult.commitCid, commitSeq: commitResult.commitSeq, success: true };
     },
 
     // Enhanced deleteRecord with tombstone handling
@@ -571,38 +535,17 @@ const AtprotoService = {
       }
       this.logger.info('Delete commit created:', commitResult.commitCid);
 
-      // Remove what the read routes see (record + reference) and the record's content block — unless
-      // another record in the new tree has identical content and therefore the same CID.
-      let stillReferenced = false;
-      await repo.tree.walkLeaves((_k, v) => { if (v === recordCid) stillReferenced = true; });
+      // Remove what the read routes see (record + reference) and the record's content block.
       const update = query => ctx.call('triplestore.update', { query, dataset: did, webId: 'system' });
       await update(`
         PREFIX atproto: <https://atproto.com/ns#>
         DELETE { ?s ?p ?o }
         WHERE { ?s a atproto:Record ; atproto:hasCollection "${collection}" ; atproto:hasRkey "${rkey}" ; ?p ?o . }`);
       await update(`DELETE WHERE { <${did}/records/${path}> ?p ?o }`);
-      if (!stillReferenced) {
-        await update(`DELETE WHERE { <https://atproto.com/blocks/${encodeURIComponent(did)}/${recordCid}> ?p ?o }`);
-      }
-
-      // Publish to RedPanda -> sidecar firehose, same path as createRecord. Best effort.
-      try {
-        const carBytes = await repo.getCheckout(commitResult.commitCid);
-        await ctx.call('atproto.redpanda.publishCommit', {
-          did,
-          canonicalAccountId,
-          repoVersion: 3,
-          rev: commitResult.rev,
-          commitCid: commitResult.commitCid,
-          prevCommitCid: commitResult.prevCommitCid || null,
-          prevDataCid: commitResult.prevDataCid || null,
-          ops: [{ action: 'delete', collection, rkey, uri: `at://${did}/${path}` }],
-          carSliceBase64: carBytes.toString('base64'),
-          emittedAt: new Date().toISOString()
-        });
-      } catch (error) {
-        this.logger.warn('Failed to publish delete commit to RedPanda:', error.message);
-      }
+      await this.dropBlockIfUnused(ctx, repo, did, recordCid);
+      await this.announceCommit(ctx, repo, { did, canonicalAccountId, commitResult }, [
+        { action: 'delete', collection, rkey, uri: `at://${did}/${path}` }
+      ]);
 
       return {
         uri: `at://${did}/${path}`,
@@ -766,6 +709,65 @@ const AtprotoService = {
       const okRkey = typeof rkey === 'string' && /^[A-Za-z0-9._:~-]{1,512}$/.test(rkey) && rkey !== '.' && rkey !== '..';
       if (!okCollection || !okRkey) {
         throw new MoleculerError('Invalid collection or record key', 400, 'INVALID_RECORD_PATH');
+      }
+    },
+
+    /** The N-triples the record read routes query. All literals are escaped. */
+    buildRecordTriples({ did, collection, rkey, cid, commitResult, record, publishedAt, canonicalRefId }) {
+      const subject = `<${this.settings.baseUri || 'https://example.com'}/atproto/${did}/${collection}/${rkey}>`;
+      const literal = value =>
+        `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r')}"`;
+      const ns = 'https://atproto.com/ns#';
+      const triple = (name, value) => `${subject} <${ns}${name}> ${literal(value)} .`;
+      return [
+        `${subject} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <${ns}Record> .`,
+        triple('hasCollection', collection),
+        triple('hasRkey', rkey),
+        triple('hasCid', cid),
+        triple('hasCommitCid', commitResult.commitCid),
+        triple('hasCommitSeq', commitResult.commitSeq),
+        triple('did', did),
+        triple('recordData', JSON.stringify(record)),
+        publishedAt &&
+          `${subject} <https://www.w3.org/ns/activitystreams#published> ${literal(publishedAt)}^^<http://www.w3.org/2001/XMLSchema#dateTime> .`,
+        canonicalRefId && triple('canonicalRefId', canonicalRefId)
+      ]
+        .filter(Boolean)
+        .join('\n');
+    },
+
+    /** Drop a record's content block, unless another record has identical content (and so the same CID). */
+    async dropBlockIfUnused(ctx, repo, did, cid) {
+      let stillReferenced = false;
+      await repo.tree.walkLeaves((_key, value) => {
+        if (value === cid) stillReferenced = true;
+      });
+      if (stillReferenced) return;
+      await ctx.call('triplestore.update', {
+        query: `DELETE WHERE { <https://atproto.com/blocks/${encodeURIComponent(did)}/${cid}> ?p ?o }`,
+        dataset: did,
+        webId: 'system'
+      });
+    },
+
+    /** Publish a commit to RedPanda -> sidecar firehose. Best effort. */
+    async announceCommit(ctx, repo, { did, canonicalAccountId, commitResult }, ops) {
+      try {
+        const carBytes = await repo.getCheckout(commitResult.commitCid);
+        await ctx.call('atproto.redpanda.publishCommit', {
+          did,
+          canonicalAccountId,
+          repoVersion: 3,
+          rev: commitResult.rev,
+          commitCid: commitResult.commitCid,
+          prevCommitCid: commitResult.prevCommitCid || null,
+          prevDataCid: commitResult.prevDataCid || null,
+          ops,
+          carSliceBase64: carBytes.toString('base64'),
+          emittedAt: new Date().toISOString()
+        });
+      } catch (error) {
+        this.logger.warn('Failed to publish commit to RedPanda:', error.message);
       }
     },
 
