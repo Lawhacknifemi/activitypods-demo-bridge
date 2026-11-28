@@ -1,7 +1,8 @@
 // repo.js - Repository implementation for SemApps atproto package
 
 const { EventEmitter } = require('events');
-const { MST, MemoryStorage, tidNow, hashToCid, cleanObject } = require('./atproto-utils');
+const { tidNow, hashToCid, cleanObject } = require('./atproto-utils');
+const { RepoTree } = require('./repo-tree');
 
 /**
  * Repository class for atproto
@@ -18,7 +19,7 @@ class Repo extends EventEmitter {
         // commits are then left unsigned, same as historical behavior.
         this.signCall = signCall;
         this.canonicalAccountId = canonicalAccountId || null;
-        this.tree = tree || MST.create(new MemoryStorage());
+        this.tree = tree || RepoTree.empty(cid => this.readBlockBytes(cid));
         this.commitSeq = 0;
         this.logger = console; // Simple console logger for now
     }
@@ -28,12 +29,12 @@ class Repo extends EventEmitter {
      * @param {string} did - The DID for the repository
      * @param {any} storage - Storage backend
      * @param {Function|null} signCall - Bound signing.signAtprotoCommit caller
-     * @param {MST} tree - Optional MST instance
+     * @param {RepoTree} tree - Optional tree
      * @param {string} [canonicalAccountId] - Owning account, required for signing
      * @returns {Repo} Initialized repository
      */
     static async initialize(did, storage, signCall, tree, canonicalAccountId) {
-        const repo = new Repo(did, storage, signCall, tree || MST.create(new MemoryStorage()), canonicalAccountId);
+        const repo = new Repo(did, storage, signCall, tree, canonicalAccountId);
 
         // Create dataset if it doesn't exist
         try {
@@ -58,8 +59,7 @@ class Repo extends EventEmitter {
             // repo. Reload the actual tree from the last known root instead.
             const rootCidStr = repo._extractCidString(initialCommit.commit?.data);
             if (rootCidStr) {
-                const { CID } = await import('multiformats/cid');
-                repo.tree = await MST.load({ get: cid => repo.getBlock(cid) }, CID.parse(rootCidStr));
+                repo.tree = RepoTree.load(cid => repo.readBlockBytes(cid), rootCidStr);
                 repo.logger.info(`Reloaded existing MST for ${did} from root ${rootCidStr}`);
             }
         }
@@ -151,18 +151,10 @@ class Repo extends EventEmitter {
     async createInitialCommit() {
         this.logger.info('Creating initial commit for repository:', this.did);
 
-        // Get the root node's CID and serialized data
-        const entries = await this.tree.getEntries();
-
-        // For initial commit, data should be null if MST is empty
-        let rootCid = null;
-        let rootSerialized = null;
-
-        if (entries.length > 0) {
-            rootCid = await this.tree.getPointer();
-            const nodeData = await this.tree.serializeNodeData(entries);
-            rootSerialized = await this.tree.encodeNodeData(nodeData);
-        }
+        // `data` is a link to the tree root even when there are no records yet: the empty tree is a
+        // real node with its own CID, and the commit spec does not allow null.
+        const rootCid = await this.tree.getPointer();
+        await this.storeTreeDiff();
 
         const initialRev = tidNow();
         const unsignedCommit = cleanObject({
@@ -177,11 +169,6 @@ class Repo extends EventEmitter {
 
         // Store commit in RDF
         await this.storeCommit(0, commitCid.toString(), commit);
-        
-        // Store root block if it exists
-        if (rootCid && rootSerialized) {
-            await this.storeBlock(rootCid.toString(), rootSerialized);
-        }
         
         // Store commit block
         await this.storeBlock(commitCid.toString(), commitBlob);
@@ -378,14 +365,12 @@ class Repo extends EventEmitter {
     }
 
     /**
-     * Fetch a block's decoded DAG-CBOR content by CID from Fuseki. This is
-     * the storage adapter MST.load() needs to lazily read tree nodes that
-     * aren't already in memory (see initialize()'s reload-on-restart path).
-     * @param {string|import('multiformats/cid').CID} cidOrString
-     * @returns {Promise<any>} decoded node data
+     * Read a stored block.
+     * @param {string} cid
+     * @returns {Promise<Buffer|null>} The block's bytes, or null if it is not stored
      */
-    async getBlock(cidOrString) {
-        const cidStr = typeof cidOrString === 'string' ? cidOrString : cidOrString.toString();
+    async readBlockBytes(cid) {
+        const cidStr = String(cid);
         const query = `
             PREFIX atproto: <https://atproto.com/ns#>
             SELECT ?data
@@ -399,14 +384,8 @@ class Repo extends EventEmitter {
 
         const result = await this.storage('query', { query, dataset: this.did, webId: 'system' });
         const bindings = Array.isArray(result) ? result : (result.results?.bindings || []);
-        if (bindings.length === 0) {
-            throw new Error(`MST block not found in Fuseki: ${cidStr}`);
-        }
-
-        const dataBase64 = bindings[0].data?.value ?? bindings[0].data;
-        const bytes = Buffer.from(dataBase64, 'base64');
-        const { dagCbor } = require('./atproto-utils');
-        return await dagCbor.decode(bytes);
+        if (bindings.length === 0) return null;
+        return Buffer.from(bindings[0].data?.value ?? bindings[0].data, 'base64');
     }
 
     /**
@@ -423,21 +402,14 @@ class Repo extends EventEmitter {
     }
 
     /**
-     * Store the MST nodes that exist now but did not exist in `previousTree`.
+     * Store the tree nodes the current tree has that are not stored yet.
      *
-     * A write can change nodes at several levels (every node on the path to the key, plus any that were
-     * split or merged), and a CAR export needs all of them. Storing only the root left the repo's CAR
-     * incomplete once the tree had more than one level.
+     * A write can change nodes at several levels (every node on the path to the key, plus any that
+     * were split or merged), and a CAR export needs all of them.
      */
-    async storeTreeDiff(previousTree) {
-        const { dagCbor } = require('./atproto-utils');
-        const known = new Set();
-        if (previousTree) {
-            for (const [ptr] of await previousTree.collectAllNodes()) known.add(ptr.toString());
-        }
-        for (const [ptr, nodeData] of await this.tree.collectAllNodes()) {
-            if (known.has(ptr.toString())) continue;
-            await this.storeBlock(ptr.toString(), await dagCbor.encode(nodeData));
+    async storeTreeDiff() {
+        for (const [cid, bytes] of await this.tree.newBlocks()) {
+            await this.storeBlock(cid, bytes);
         }
     }
 
@@ -610,7 +582,7 @@ class Repo extends EventEmitter {
 
     /**
      * Get the current MST tree
-     * @returns {MST} Current MST tree
+     * @returns {RepoTree} Current MST tree
      */
     getTree() {
         return this.tree;

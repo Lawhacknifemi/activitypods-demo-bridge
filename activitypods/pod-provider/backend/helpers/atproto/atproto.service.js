@@ -1,4 +1,4 @@
-const { tidNow, hashToCid, cleanObject, dagCbor, MST, MemoryStorage, Repo } = require('../../helpers/atproto/atproto-utils');
+const { tidNow, hashToCid, cleanObject, dagCbor, Repo } = require('../../helpers/atproto/atproto-utils');
 const { Errors: WebErrors } = require('moleculer-web');
 const { MoleculerError } = require('moleculer').Errors;
 
@@ -7,16 +7,13 @@ const AtprotoService = {
   settings: {
     baseUri: null,
     podProvider: false,
-    mstStorage: null,
     repositories: new Map(), // Store repositories by DID
     globalSeq: 0             // Global monotonic sequence counter for firehose
   },
   dependencies: ['triplestore', 'jsonld'],
   
   async started() {
-    // Initialize MST storage
-    this.settings.mstStorage = new MemoryStorage();
-    this.logger.info('Atproto service started with MST storage and repository support!');
+    this.logger.info('Atproto service started with repository support!');
   },
 
   actions: {
@@ -99,16 +96,23 @@ const AtprotoService = {
       
       const repo = await this.loadRepo(ctx, did, canonicalAccountId);
       
-      // Add record to repository's MST (tree.add returns a new immutable MST)
+      // Add record to repository's MST (tree.add returns a new immutable tree)
       const previousTree = repo.tree;
-      repo.tree = await previousTree.add(`${collection}/${recordKey}`, recordCid.toString());
+      let commitResult;
+      try {
+        repo.tree = await previousTree.add(`${collection}/${recordKey}`, recordCid.toString());
 
-      // Store every MST node this write created/changed BEFORE createCommit, so the commit's root and
-      // everything beneath it are present for CAR export (not just the root node).
-      await repo.storeTreeDiff(previousTree);
+        // Store every tree node this write created BEFORE createCommit, so the commit's root and
+        // everything beneath it are present for CAR export.
+        await repo.storeTreeDiff();
 
-      // Create commit for this record
-      const commitResult = await repo.createCommit(collection, recordKey, recordCid.toString());
+        // Create commit for this record
+        commitResult = await repo.createCommit(collection, recordKey, recordCid.toString());
+      } catch (error) {
+        // The in-memory tree must never run ahead of what was actually committed.
+        repo.tree = previousTree;
+        throw error;
+      }
       this.logger.info('Commit created:', commitResult.commitCid);
 
       // Store the record's raw DAG-CBOR bytes as a block
@@ -453,7 +457,7 @@ const AtprotoService = {
       let commitResult;
       try {
         repo.tree = await previousTree.update(path, cid);
-        await repo.storeTreeDiff(previousTree);
+        await repo.storeTreeDiff();
         await repo.storeBlock(cid, recordBytes);
         // createCommit inserts the new record reference, so the old one has to go first.
         await update(`DELETE WHERE { <${did}/records/${path}> ?p ?o }`);
@@ -525,7 +529,7 @@ const AtprotoService = {
       let commitResult;
       try {
         repo.tree = await previousTree.delete(path);
-        await repo.storeTreeDiff(previousTree);
+        await repo.storeTreeDiff();
         commitResult = await repo.createCommit(collection, rkey, null, new Set(), { action: 'delete' });
       } catch (error) {
         // The in-memory tree must never run ahead of what was actually committed.

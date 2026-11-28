@@ -130,15 +130,8 @@ module.exports = {
     }
 };
 
-// Export MST utilities
-const { MST, MemoryStorage, NodeEntry, leadingZerosOnHash, isValidMstKey, ensureValidMstKey } = require('./mst');
-
-module.exports.MST = MST;
-module.exports.MemoryStorage = MemoryStorage;
-module.exports.NodeEntry = NodeEntry;
-module.exports.leadingZerosOnHash = leadingZerosOnHash;
-module.exports.isValidMstKey = isValidMstKey;
-module.exports.ensureValidMstKey = ensureValidMstKey;
+// Export the repository tree
+module.exports.RepoTree = require('./repo-tree').RepoTree;
 
 // Export Repo utilities
 const { Repo } = require('./repo');
