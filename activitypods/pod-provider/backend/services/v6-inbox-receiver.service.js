@@ -9,11 +9,24 @@
  * The sidecar has already verified the HTTP signature, so we skip
  * signature validation and trust the verifiedActorUri.
  *
- * Route: POST /api/internal/inbox/receive
+ * Routes: POST /api/internal/activitypub-bridge/inbox/receive  (sidecar inbound worker)
+ *         POST /api/internal/inbox/receive                      (older sidecar paths)
  * Auth:  Bearer ${ACTIVITYPODS_TOKEN}  (same secret as ACTIVITYPODS_TOKEN on the sidecar)
  */
 
+const crypto = require("node:crypto");
 const { Errors: E } = require("moleculer-web");
+const CONFIG = require("../config/config");
+
+// The sidecar worker posts to the first path; older senders and config use the second. The first is
+// deeper than the "/api/internal/activitypub-bridge" resolver route, so the gateway matches it first.
+const ROUTE_PATHS = ["/api/internal/activitypub-bridge/inbox", "/api/internal/inbox"];
+
+function safeTokenEquals(expected, supplied) {
+  const a = Buffer.from(expected || "");
+  const b = Buffer.from(supplied || "");
+  return a.length > 0 && a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 
 module.exports = {
   name: "sidecar.inbox-receiver",
@@ -24,6 +37,8 @@ module.exports = {
     // Must match ACTIVITYPODS_TOKEN in the sidecar's environment.
     // Both sides MUST reference the same shared secret value.
     sidecarToken: process.env.ACTIVITYPODS_TOKEN || "",
+    baseUrl: CONFIG.BASE_URL,
+    maxActivityBytes: 256 * 1024,
   },
 
   async started() {
@@ -34,26 +49,27 @@ module.exports = {
     }
 
     // api.addRoute is a local call — functions survive without serialization
-    await this.broker.call("api.addRoute", {
-      route: {
-        path: "/api/internal/inbox",
-        authorization: false,
-        authentication: false,
-        bodyParsers: { json: { strict: false } },
-        onBeforeCall(ctx, route, req) {
-          const authHeader = req.headers["authorization"] || "";
-          const [scheme, token] = authHeader.split(" ");
-          if (scheme !== "Bearer" || !sidecarToken || token !== sidecarToken) {
-            throw new E.UnAuthorizedError(E.ERR_NO_TOKEN, null, "Invalid sidecar token");
-          }
+    for (const path of ROUTE_PATHS) {
+      await this.broker.call("api.addRoute", {
+        route: {
+          path,
+          authorization: false,
+          authentication: false,
+          bodyParsers: { json: { strict: false, limit: "512kb" } },
+          onBeforeCall(ctx, route, req) {
+            const authHeader = req.headers["authorization"] || "";
+            const [scheme, token] = authHeader.split(" ");
+            if (scheme !== "Bearer" || !safeTokenEquals(sidecarToken, token)) {
+              throw new E.UnAuthorizedError(E.ERR_NO_TOKEN, null, "Invalid sidecar token");
+            }
+          },
+          aliases: {
+            "POST /receive": "sidecar.inbox-receiver.receive",
+          },
         },
-        aliases: {
-          "POST /receive": "sidecar.inbox-receiver.receive",
-        },
-      },
-    });
-
-    this.logger.info("[SidecarInbox] Route POST /api/internal/inbox/receive registered");
+      });
+      this.logger.info(`[SidecarInbox] Route POST ${path}/receive registered`);
+    }
   },
 
   actions: {
@@ -70,9 +86,17 @@ module.exports = {
         ctx.meta.$statusCode = 400;
         return { error: "invalid_request", message: "targetInbox is required" };
       }
-      if (!activity || typeof activity !== "object") {
+      if (!this.isLocalInbox(targetInbox)) {
+        ctx.meta.$statusCode = 400;
+        return { error: "invalid_request", message: "targetInbox must be an inbox on this server" };
+      }
+      if (!activity || typeof activity !== "object" || Array.isArray(activity)) {
         ctx.meta.$statusCode = 400;
         return { error: "invalid_request", message: "activity is required" };
+      }
+      if (Buffer.byteLength(JSON.stringify(activity), "utf8") > this.settings.maxActivityBytes) {
+        ctx.meta.$statusCode = 413;
+        return { error: "payload_too_large", message: "activity is too large" };
       }
       if (!verifiedActorUri || typeof verifiedActorUri !== "string") {
         ctx.meta.$statusCode = 400;
@@ -131,6 +155,18 @@ module.exports = {
 
         ctx.meta.$statusCode = 500;
         return { success: false, error: "processing_error", message: err.message };
+      }
+    },
+  },
+
+  methods: {
+    /** Only deliver into inboxes this server hosts. */
+    isLocalInbox(value) {
+      try {
+        const url = new URL(value);
+        return url.origin === new URL(this.settings.baseUrl).origin && url.pathname.endsWith("/inbox");
+      } catch {
+        return false;
       }
     },
   },

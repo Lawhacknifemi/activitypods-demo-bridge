@@ -209,7 +209,41 @@ module.exports = {
   // in this system actorUri *is* the webId (there is no indirection to
   // resolve), and the keyId embedded in the Signature header is that same
   // raw actor/webId URI — not a separate `#fragment` lookup.
-  dependencies: ["keys", "activitypub.actor", "identitybindings"],
+  dependencies: ["api", "keys", "activitypub.actor", "identitybindings"],
+
+  // The `rest` annotations on the actions below are not mounted by the gateway on their own (no
+  // autoAliases), so the routes the sidecar calls are registered explicitly here. Every action still
+  // authenticates the caller itself via _auth().
+  async started() {
+    const token = this.settings.auth.bearerToken;
+    // These endpoints sign with users' private keys (including PLC rotation keys), so never expose
+    // them in production behind a missing or development token.
+    if (process.env.NODE_ENV === "production" && (!token || token === "local-dev-token")) {
+      this.logger.error("[Signing] Routes NOT registered: set a strong, unique ACTIVITYPODS_TOKEN");
+      return;
+    }
+
+    await this.broker.call("api.addRoute", {
+      route: {
+        name: "signing-internal",
+        path: "/api/internal",
+        authorization: false,
+        authentication: false,
+        bodyParsers: { json: { strict: false, limit: this.settings.limits.maxBodyBytes } },
+        onBeforeCall(ctx, route, req) {
+          ctx.meta.$headers = req.headers;
+        },
+        aliases: {
+          "POST /signatures/batch": "signing.signHttpRequestsBatch",
+          "POST /atproto/commit-sign": "signing.signAtprotoCommit",
+          "POST /atproto/plc-sign": "signing.signAtprotoPlcOp",
+          "GET /atproto/public-key": "signing.getAtprotoPublicKey",
+        },
+      },
+    });
+
+    this.logger.info("[Signing] Internal signing routes registered under /api/internal");
+  },
 
   settings: {
     auth: {
@@ -644,8 +678,9 @@ module.exports = {
       if (!auth || !String(auth).startsWith("Bearer ")) {
         throw new MoleculerError("Missing bearer token", 401, "AUTH_FAILED");
       }
-      const token = String(auth).slice(7);
-      if (!this.settings.auth.bearerToken || token !== this.settings.auth.bearerToken) {
+      const expected = Buffer.from(this.settings.auth.bearerToken || "");
+      const supplied = Buffer.from(String(auth).slice(7));
+      if (!expected.length || expected.length !== supplied.length || !crypto.timingSafeEqual(expected, supplied)) {
         throw new MoleculerError("Invalid bearer token", 403, "AUTH_FAILED");
       }
     },

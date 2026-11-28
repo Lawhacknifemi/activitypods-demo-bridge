@@ -53,16 +53,12 @@ module.exports = {
         const { activity } = ctx.params;
         const actorUri = getActivityActorUri(activity);
 
-        // Resolve remote delivery targets (not provided by ActivityPods in this event)
-        let deliveryTargets = [];
-        if (actorUri) {
-          try {
-            const result = await ctx.call('outbox-emitter.resolveDeliveryTargets', { actorUri, activity });
-            deliveryTargets = result.targets || [];
-          } catch (err) {
-            this.logger.warn("Failed to resolve delivery targets", { actorUri, error: err.message });
-          }
-        }
+        // Remote delivery has exactly ONE owner: the SemApps outbox, which queues its own `remotePost`
+        // job for every remote recipient. Handing the sidecar targets as well would send every activity
+        // twice, so the event carries none (the sidecar still records it for feeds and search).
+        // Moving delivery to the sidecar needs native `remotePost` switched off and a durable handoff
+        // first; resolveDeliveryTargets below is what that step will use.
+        const deliveryTargets = [];
 
         // Build the event payload matching the Stream1 schema
         const event = {
