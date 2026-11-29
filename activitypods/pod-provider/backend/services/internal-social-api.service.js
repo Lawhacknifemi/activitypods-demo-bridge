@@ -24,6 +24,8 @@
  *        → 201 { activityUri: string; activity: object }
  *        Post any ActivityPub activity to an actor's outbox.
  *        Handles Create(Note), Follow, Like, Announce, Undo, etc.
+ *        A public Create, Announce, Like or Undo also gets, in `cc`, the followers
+ *        and/or author who should receive it (see helpers/audience.js).
  *        targetProtocol defaults to 'all' (mirrored to ATProto too, same as
  *        always). Pass 'activitypods' to suppress the ATProto mirror for
  *        this activity — see atproto.bridge's handleActivityPubPost, which
@@ -89,10 +91,14 @@ const userSessionToken = require('../helpers/user-session-token');
 const deliveryGrant = require('../helpers/delivery-grant');
 const { trustedClientIds, appHasRight } = require('../helpers/app-grants');
 const { readCollectionPage } = require('../helpers/collection-reader');
+const { completeAudience, authorOf } = require('../helpers/audience');
+const { MIME_TYPES } = require('@semapps/mime-types');
 
 const AS_CONTEXT = 'https://www.w3.org/ns/activitystreams';
 const DEFAULT_PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 100;
+// Looking up an author may mean asking another server; posting must not hang on it.
+const AUTHOR_LOOKUP_TIMEOUT_MS = 5000;
 
 module.exports = {
   name: 'internal-social-api',
@@ -238,8 +244,11 @@ module.exports = {
         // survive that JSON-LD round trip without a declared context term;
         // an absolute-IRI key does, regardless of context — see
         // atproto.bridge.handleActivityPubPost for the read side.
+        // "Public" alone delivers to nobody: add followers and the author concerned.
+        const addressed = await completeAudience(activity, this.audienceLookups(ctx, actorUri, actor));
+
         const posted = await ctx.call('activitypub.outbox.post', {
-          ...activity,
+          ...addressed,
           // After the spread: the activity must not be able to choose another outbox.
           collectionUri: outboxUri,
           accept: 'application/ld+json',
@@ -694,6 +703,40 @@ module.exports = {
   },
 
   methods: {
+    /** What completeAudience (helpers/audience.js) needs to know, read as the posting actor. */
+    audienceLookups(ctx, actorUri, actor) {
+      return {
+        actorUri,
+        followersUri: actor.followers,
+        findAuthor: async objectUri => {
+          // at:// subjects exist only on ATProto: there is nobody to deliver to.
+          if (!/^https?:\/\//.test(objectUri)) return undefined;
+          try {
+            const object = await ctx.call(
+              'ldp.resource.get',
+              { resourceUri: objectUri, accept: MIME_TYPES.JSON, webId: actorUri },
+              { timeout: AUTHOR_LOOKUP_TIMEOUT_MS },
+            );
+            const author = authorOf(object, objectUri);
+            if (!author) this.logger.warn(`[InternalSocialApi] No usable author on ${objectUri}; not delivered to them`);
+            return author;
+          } catch (error) {
+            this.logger.warn(`[InternalSocialApi] Cannot read ${objectUri}; its author is not delivered to: ${error.message}`);
+            return undefined;
+          }
+        },
+        findOwnActivity: async activityUri => {
+          if (!activityUri.startsWith(`${actorUri}/`)) return undefined;
+          try {
+            const original = await ctx.call('activitypub.activity.get', { resourceUri: activityUri, webId: actorUri });
+            return original.actor === actorUri ? original : undefined;
+          } catch (error) {
+            this.logger.warn(`[InternalSocialApi] Cannot read ${activityUri} being undone: ${error.message}`);
+            return undefined;
+          }
+        },
+      };
+    },
 
     // -------------------------------------------------------------------------
     // Auth helpers
