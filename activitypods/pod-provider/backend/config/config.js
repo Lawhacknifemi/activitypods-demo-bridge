@@ -26,6 +26,13 @@ module.exports = {
   // what gets published as the `services.atproto_pds.endpoint` in a
   // did:plc genesis operation, so it must be reachable by real relays.
   ATPROTO_PDS_ENDPOINT: process.env.ATPROTO_PDS_ENDPOINT || 'http://localhost:8080',
+  // Who sends activities to other servers: 'activitypods' (default), or 'sidecar', which sends once
+  // per shared inbox (see helpers/delivery-handoff.js).
+  DELIVERY_OWNER: process.env.DELIVERY_OWNER || 'activitypods',
+  SIDECAR_DELIVERY_URL:
+    process.env.SIDECAR_DELIVERY_URL ||
+    new URL('/webhook/delivery', process.env.SIDECAR_WEBHOOK_URL || 'http://fedify-sidecar:8080/webhook/outbox').href,
+  SIDECAR_TOKEN: process.env.SIDECAR_TOKEN || '',
   // Fuseki
   SPARQL_ENDPOINT: process.env.SEMAPPS_SPARQL_ENDPOINT,
   JENA_USER: process.env.SEMAPPS_JENA_USER,

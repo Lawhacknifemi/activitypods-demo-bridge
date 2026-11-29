@@ -53,11 +53,10 @@ module.exports = {
         const { activity } = ctx.params;
         const actorUri = getActivityActorUri(activity);
 
-        // Remote delivery has exactly ONE owner: the SemApps outbox, which queues its own `remotePost`
-        // job for every remote recipient. Handing the sidecar targets as well would send every activity
-        // twice, so the event carries none (the sidecar still records it for feeds and search).
-        // Moving delivery to the sidecar needs native `remotePost` switched off and a durable handoff
-        // first; resolveDeliveryTargets below is what that step will use.
+        // Remote delivery has exactly ONE owner, and it is never this event: it can be lost, and
+        // handing the sidecar targets here would send every activity twice. So it carries none (the
+        // sidecar still records the activity for feeds and search). Delivery is the outbox's
+        // `remotePost` job, which sends itself or hands over to the sidecar: DELIVERY_OWNER.
         const deliveryTargets = [];
 
         // Build the event payload matching the Stream1 schema
