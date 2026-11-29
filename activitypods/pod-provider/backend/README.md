@@ -82,8 +82,6 @@ cd pod-provider/backend
 yarn install
 ```
 
-> The backend links `@semapps/atproto` from the local `semapps/` sibling repo via `file:` protocol. If you don't have that repo, see [Linking local packages](#linking-local-packages).
-
 ### 3. Start the backend
 
 ```bash
@@ -285,27 +283,6 @@ After creating a record via `POST /atproto/record/...`, `EventsSeenSinceStartup`
 
 ---
 
-## Linking local packages
-
-The backend depends on `@semapps/atproto` which is not published to npm. It's linked from the local `semapps/` repo via Yarn's `file:` protocol.
-
-If you have the semapps repo at `../../semapps/src/middleware/packages/atproto` relative to the backend:
-
-```bash
-# Already configured in package.json — just install
-yarn install
-```
-
-If your semapps repo is at a different path, update `package.json`:
-
-```json
-"@semapps/atproto": "file:/absolute/path/to/semapps/src/middleware/packages/atproto"
-```
-
-After changing any file in the `@semapps/atproto` package, run `yarn install` again to copy the changes into `node_modules`.
-
----
-
 ## Maintenance
 
 ### Compact Fuseki datasets
@@ -377,7 +354,7 @@ pod-provider/backend/
 | ActivityPub | [@semapps/activitypub](https://semapps.org) |
 | Linked Data Platform | [@semapps/ldp](https://semapps.org) |
 | Web Access Control | [@semapps/webacl](https://semapps.org) |
-| AT Protocol | `@semapps/atproto` (local package) |
+| AT Protocol | `helpers/atproto/` in this backend |
 | DAG-CBOR | [@ipld/dag-cbor](https://github.com/ipld/js-dag-cbor) |
 | CID generation | [multiformats](https://github.com/multiformats/js-multiformats) |
 | Email | [moleculer-mail](https://github.com/moleculerjs/moleculer-addons) + Handlebars |

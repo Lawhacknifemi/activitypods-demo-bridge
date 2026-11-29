@@ -671,22 +671,6 @@
     sparqljs "^3.5.2"
     url-join "^4.0.1"
 
-"@semapps/atproto@file:/Users/sheriflawal/Dev/activitypods-demo-bridge/semapps/src/middleware/packages/atproto":
-  version "1.0.0"
-  resolved "file:../../../../../activitypods-demo-bridge/semapps/src/middleware/packages/atproto"
-  dependencies:
-    "@ipld/dag-cbor" "^3.0.0"
-    "@semapps/jsonld" "1.1.4"
-    "@semapps/triplestore" "1.1.4"
-    async-lock "^1.4.1"
-    base64url "^3.0.1"
-    crypto "^1.0.1"
-    jsonwebtoken "^9.0.2"
-    moleculer "^0.14.18"
-    moleculer-web "^0.10.0-beta1"
-    multiformats "^13.3.7"
-    ws "^8.18.3"
-
 "@semapps/auth@1.1.2":
   version "1.1.2"
   resolved "https://registry.npmjs.org/@semapps/auth/-/auth-1.1.2.tgz"
