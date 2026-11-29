@@ -67,3 +67,14 @@ test('values that could alter the query are refused before it runs', async () =>
     assert.strictEqual(ctx.queries.length, 0);
   }
 });
+
+test('an embedded object comes back with its address as id', async () => {
+  const ctx = fakeContext(uris.slice(0, 1));
+  const call = ctx.call;
+  ctx.call = async (action, params) =>
+    action === 'ldp.resource.get'
+      ? { id: params.resourceUri, type: 'Create', object: { type: 'Note', current: 'https://pod.example/alice/note/1' } }
+      : call(action, params);
+  const [item] = (await read(ctx)).items;
+  assert.deepStrictEqual(item.object, { id: 'https://pod.example/alice/note/1', type: 'Note' });
+});

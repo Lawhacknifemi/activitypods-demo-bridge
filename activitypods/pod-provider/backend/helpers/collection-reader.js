@@ -8,6 +8,7 @@
  */
 
 const { MIME_TYPES } = require('@semapps/mime-types');
+const { objectCurrentToId } = require('@semapps/activitypub/utils');
 const { MoleculerError } = require('moleculer').Errors;
 
 const AS = 'https://www.w3.org/ns/activitystreams#';
@@ -69,7 +70,8 @@ async function readCollectionPage(ctx, options) {
         webId
       });
       const { '@context': _context, ...activity } = item;
-      items.push(activity);
+      // Stored activities keep the object's address under `current`; give it back as `id`.
+      items.push(objectCurrentToId(activity));
     } catch (error) {
       // Gone, or not readable by this caller: leave it out, as the library does.
       if (error.code !== 404 && error.code !== 403) throw error;
