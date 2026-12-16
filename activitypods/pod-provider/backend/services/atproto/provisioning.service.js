@@ -12,8 +12,10 @@
 
 const CONFIG = require('../../config/config');
 const { provisionIdentity } = require('../../helpers/atproto/provisioning');
+const { namedNode, quad } = require('@rdfjs/data-model');
 
 const NS = 'https://activitypods.org/ns#';
+const AS_ALSO_KNOWN_AS = 'https://www.w3.org/ns/activitystreams#alsoKnownAs';
 
 /** Account URIs are interpolated into SPARQL, so refuse anything that could escape an IRI or literal. */
 function assertAccountUri(webId) {
@@ -94,11 +96,29 @@ module.exports = {
         await this.broker
           .call('atproto.bridge.registerMapping', { actorUri: webId, did: result.did })
           .catch(error => this.logger.warn(`[Provisioning] Bridge mapping not cached: ${error.message}`));
+        await this.publishDidOnActor(webId, username, result.did).catch(error =>
+          this.logger.warn(`[Provisioning] DID not added to ${webId}'s profile: ${error.message}`)
+        );
         this.logger.info(`[Provisioning] ${webId} -> ${result.did}`);
       } else {
         this.logger.warn(`[Provisioning] ${webId} is pending: ${result.error}`);
       }
       return result;
+    },
+
+    /**
+     * Lists the DID in the actor's alsoKnownAs as at://<did>, so apps reading the profile can find the
+     * Bluesky identity. Adding a triple that is already there changes nothing, so this is safe to repeat.
+     */
+    async publishDidOnActor(webId, username, did) {
+      await this.broker.call(
+        'ldp.resource.patch',
+        {
+          resourceUri: webId,
+          triplesToAdd: [quad(namedNode(webId), namedNode(AS_ALSO_KNOWN_AS), namedNode(`at://${did}`))]
+        },
+        { meta: { webId: 'system', dataset: username, skipObjectsWatcher: true } }
+      );
     },
 
     dependenciesFor(webId, username) {
