@@ -13,6 +13,7 @@
 "use strict";
 
 const { Kafka, logLevel } = require("kafkajs");
+const { createCommitQueue } = require("../../helpers/atproto/commit-queue");
 
 const DEFAULT_BROKERS = (process.env.REDPANDA_BROKERS || "localhost:19092")
   .split(",")
@@ -37,9 +38,17 @@ module.exports = {
     this._producer = this._kafka.producer();
     this._connected = false;
     this._connecting = null;
+    this._queue = createCommitQueue({
+      send: event => this.sendCommit(event),
+      logger: this.logger
+    });
   },
 
   async stopped() {
+    // Give queued commits a moment to go out before disconnecting.
+    if (!(await this._queue.drain(5000))) {
+      this.logger.warn(`[atproto.redpanda] stopping with ${this._queue.pending} commits not yet published`);
+    }
     if (this._connected) {
       try {
         await this._producer.disconnect();
@@ -51,17 +60,34 @@ module.exports = {
 
   actions: {
     /**
-     * Publish an AtCommitV1-shaped event for a native ActivityPods-authored
-     * AT repo commit. Best-effort: throws on failure so the caller
-     * (helpers/atproto/atproto.service.js#createRecord) can log/report it,
-     * but never blocks or fails the underlying AP post.
+     * Queue an AtCommitV1-shaped event for a native ActivityPods-authored AT
+     * repo commit and return at once, so a record write never waits on
+     * RedPanda. Commits for one DID are published in order; a failure is
+     * logged, never returned to the writer.
+     */
+    queueCommit(ctx) {
+      const event = this.validateCommit(ctx.params);
+      return { queued: this._queue.enqueue(event.did, event) };
+    },
+
+    /**
+     * Publish a commit and wait for RedPanda to accept it. Throws on failure.
+     * Record writes use queueCommit instead.
      */
     async publishCommit(ctx) {
-      const event = ctx.params;
-      if (!event || !event.did || !event.commitCid) {
-        throw new Error("publishCommit requires at least { did, commitCid }");
-      }
+      return this.sendCommit(this.validateCommit(ctx.params));
+    }
+  },
 
+  methods: {
+    validateCommit(event) {
+      if (!event || !event.did || !event.commitCid) {
+        throw new Error("a commit needs at least { did, commitCid }");
+      }
+      return event;
+    },
+
+    async sendCommit(event) {
       await this._ensureConnected();
 
       await this._producer.send({
@@ -83,10 +109,8 @@ module.exports = {
       );
 
       return { ok: true, topic: this.settings.topic };
-    }
-  },
+    },
 
-  methods: {
     async _ensureConnected() {
       if (this._connected) return;
       if (!this._connecting) {

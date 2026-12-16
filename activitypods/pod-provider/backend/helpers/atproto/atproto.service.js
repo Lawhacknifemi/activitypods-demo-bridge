@@ -184,15 +184,16 @@ const AtprotoService = {
           rkey: recordKey
         });
 
-        // Publish the commit onto RedPanda's at.commit.v1 topic — this is
+        // Queue the commit for RedPanda's at.commit.v1 topic — this is
         // what fedify-sidecar's AtFirehoseRuntime already consumes and
         // serves over com.atproto.sync.subscribeRepos to real relays.
+        // Queued, not awaited: the write must not wait on RedPanda.
         // Replaces the old atproto.federation.broadcastToFirehose call,
         // which only broadcast to this service's own disconnected local
         // firehose port.
         try {
           const carBytes = await repo.getCheckout(commitResult.commitCid);
-          await ctx.call('atproto.redpanda.publishCommit', {
+          await ctx.call('atproto.redpanda.queueCommit', {
             did,
             canonicalAccountId,
             repoVersion: 3,
@@ -214,7 +215,7 @@ const AtprotoService = {
             emittedAt: new Date().toISOString()
           });
         } catch (error) {
-          this.logger.warn('Failed to publish commit to RedPanda:', error.message);
+          this.logger.warn('Failed to queue commit for RedPanda:', error.message);
         }
 
         return {
@@ -760,11 +761,11 @@ const AtprotoService = {
       });
     },
 
-    /** Publish a commit to RedPanda -> sidecar firehose. Best effort. */
+    /** Queue a commit for RedPanda -> sidecar firehose, without waiting for it. Best effort. */
     async announceCommit(ctx, repo, { did, canonicalAccountId, commitResult }, ops) {
       try {
         const carBytes = await repo.getCheckout(commitResult.commitCid);
-        await ctx.call('atproto.redpanda.publishCommit', {
+        await ctx.call('atproto.redpanda.queueCommit', {
           did,
           canonicalAccountId,
           repoVersion: 3,
@@ -777,7 +778,7 @@ const AtprotoService = {
           emittedAt: new Date().toISOString()
         });
       } catch (error) {
-        this.logger.warn('Failed to publish commit to RedPanda:', error.message);
+        this.logger.warn('Failed to queue commit for RedPanda:', error.message);
       }
     },
 
